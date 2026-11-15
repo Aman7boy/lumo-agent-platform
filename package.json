@@ -1,0 +1,52 @@
+{
+  "name": "nexus-agent-os",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Lumo — multi-tenant AI agent platform",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "tsx watch server/index.ts",
+    "dev:client": "vite",
+    "build": "vite build && tsc -p tsconfig.json",
+    "start": "NODE_ENV=production node dist/server/index.js",
+    "migrate": "tsx server/db/migrate.ts",
+    "seed": "tsx scripts/seed.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "test:api": "tsx tests/api.test.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.5.16",
+    "@electric-sql/pglite-pgvector": "^0.0.17",
+    "@tanstack/react-query": "^5.107.1",
+    "clsx": "^2.1.1",
+    "exceljs": "^4.4.0",
+    "express": "^4.22.3",
+    "lucide-react": "^1.73.0",
+    "mammoth": "^1.13.0",
+    "multer": "^2.5.0",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "react-router-dom": "^7.18.5",
+    "recharts": "^3.10.1",
+    "remark-gfm": "^4.0.1",
+    "unpdf": "^2.2.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/express": "^4.17.21",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^26.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8"
+  }
+}
