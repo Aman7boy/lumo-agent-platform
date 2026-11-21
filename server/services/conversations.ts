@@ -1,5 +1,6 @@
 import { withTenant } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
+import { emitEvent } from './webhooks.js';
 
 export interface ConversationListOptions {
   agentId?: string | null;
@@ -68,7 +69,7 @@ export async function createConversation(
   orgId: string,
   input: { agentId: string; userId?: string | null; channel?: string; title?: string | null; externalRef?: string | null },
 ) {
-  return withTenant({ orgId }, async (q) => {
+  const conversationId = await withTenant({ orgId }, async (q) => {
     const agent = await q.query('SELECT id, status FROM agents WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL', [
       input.agentId,
       orgId,
@@ -89,6 +90,17 @@ export async function createConversation(
     );
     return rows[0]!.id;
   });
+
+  // Emitted only after the row is committed, so subscribers never receive an
+  // event for a conversation that does not exist.
+  await emitEvent(orgId, 'conversation.created', {
+    conversationId,
+    agentId: input.agentId,
+    channel: input.channel ?? 'web',
+    title: input.title ?? null,
+    userId: input.userId ?? null,
+  });
+  return conversationId;
 }
 
 export async function getConversation(orgId: string, conversationId: string) {

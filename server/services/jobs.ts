@@ -9,6 +9,7 @@ export type JobType =
   | 'workflow.schedule'
   | 'telegram.set_webhook'
   | 'memory.compact'
+  | 'webhook.deliver'
   | 'session.cleanup';
 
 type Handler = (payload: Record<string, any>, job: { id: string; orgId: string | null; type: string }) => Promise<void>;

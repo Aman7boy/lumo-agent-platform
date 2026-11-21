@@ -11,6 +11,7 @@ import {
   saveCredentials,
   testCredential,
 } from '../services/integrations.js';
+import { emitEvent } from '../services/webhooks.js';
 
 export const toolsRouter = Router();
 toolsRouter.use(requireAuth, requireOrg);
@@ -160,6 +161,7 @@ integrationsRouter.delete(
   requirePermission('integration.write'),
   asyncHandler(async (req, res) => {
     await deleteCredential(req.auth.orgId!, req.auth.user!.id, req.params.id);
+    await emitEvent(req.auth.orgId!, 'integration.disconnected', { credentialId: req.params.id });
     res.json({ ok: true });
   }),
 );

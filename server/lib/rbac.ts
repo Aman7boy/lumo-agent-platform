@@ -37,6 +37,8 @@ export const PERMISSIONS = [
   'deployment.write',
   'apikey.read',
   'apikey.write',
+  'webhook.read',
+  'webhook.write',
   'usage.read',
   'audit.read',
 ] as const;
@@ -57,6 +59,7 @@ const READ_ONLY: Permission[] = [
   'workflow.read',
   'deployment.read',
   'apikey.read',
+  'webhook.read',
   'usage.read',
 ];
 
@@ -79,6 +82,7 @@ const AGENT_MANAGER: Permission[] = [
   'workflow.write',
   'deployment.write',
   'apikey.write',
+  'webhook.write',
   'voice.write',
   'conversation.delete',
 ];

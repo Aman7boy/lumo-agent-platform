@@ -13,6 +13,7 @@ import { toolsRouter, integrationsRouter } from './routes/tools.js';
 import { knowledgeRouter } from './routes/knowledge.js';
 import { conversationsRouter } from './routes/conversations.js';
 import { apiKeysRouter, deploymentsRouter } from './routes/deployments.js';
+import { webhooksRouter } from './routes/webhooks.js';
 import { workflowsRouter } from './routes/workflows.js';
 import { insightsRouter, publicPlansRouter } from './routes/insights.js';
 import { adminRouter } from './routes/admin.js';
@@ -91,6 +92,7 @@ export function createApp() {
   app.use('/api/conversations', conversationsRouter);
   app.use('/api/deployments', deploymentsRouter);
   app.use('/api/api-keys', apiKeysRouter);
+  app.use('/api/webhooks', webhooksRouter);
   app.use('/api/workflows', workflowsRouter);
   app.use('/api/dashboard', insightsRouter);
   app.use('/api/public', publicPlansRouter);

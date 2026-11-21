@@ -13,6 +13,7 @@ import {
   Send,
   Trash2,
   Webhook,
+  Zap,
 } from 'lucide-react';
 import { api, formatDateTime, timeAgo } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -33,8 +34,11 @@ import {
   Select,
   StatCard,
   Table,
+  Tabs,
   Td,
+  Textarea,
   Th,
+  CodeBlock,
   statusTone,
   useToast,
 } from '../components/ui';
@@ -81,6 +85,7 @@ export default function DeploymentsPage() {
   const [keyOpen, setKeyOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Deployment | null>(null);
   const [pendingKeyDelete, setPendingKeyDelete] = useState<ApiKey | null>(null);
+  const [view, setView] = useState<'channels' | 'webhooks'>('channels');
 
   const deployments = useQuery<{ deployments: Deployment[] }>({
     queryKey: ['deployments'],
@@ -196,7 +201,7 @@ export default function DeploymentsPage() {
         title="Deployments & API"
         description="Publish agents to real channels and issue workspace API keys. Keys are shown once and stored hashed."
         actions={
-          can('deployment.write') ? (
+          can('deployment.write') && view === 'channels' ? (
             <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => setCreateOpen(true)}>
               New channel
             </Button>
@@ -204,6 +209,17 @@ export default function DeploymentsPage() {
         }
       />
 
+      <Tabs
+        value={view}
+        onChange={(next) => setView(next)}
+        tabs={[
+          { id: 'channels' as const, label: 'Channels & API' },
+          { id: 'webhooks' as const, label: 'Webhooks' },
+        ]}
+      />
+
+      {view === 'channels' ? (
+        <>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Channels" value={rows.length} icon={<Globe className="h-4 w-4" />} />
         <StatCard label="Active" value={rows.filter((row) => row.status === 'active').length} />
@@ -391,6 +407,11 @@ export default function DeploymentsPage() {
         </Card>
       ) : null}
 
+        </>
+      ) : (
+        <WebhooksPanel />
+      )}
+
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Deploy an agent">
         <form onSubmit={submit} className="space-y-4">
           <Field label="Agent">
@@ -517,6 +538,497 @@ export default function DeploymentsPage() {
         title={`Revoke ${pendingKeyDelete?.name ?? 'key'}?`}
         description="Requests using this key start failing immediately. This cannot be undone."
         confirmLabel="Revoke key"
+      />
+    </div>
+  );
+}
+
+/* --------------------------------- webhooks -------------------------------- */
+
+const EVENT_LABELS: Record<string, string> = {
+  'agent.execution.started': 'Agent execution started',
+  'agent.execution.completed': 'Agent execution completed',
+  'agent.execution.failed': 'Agent execution failed',
+  'conversation.created': 'Conversation created',
+  'approval.requested': 'Approval requested',
+  'approval.completed': 'Approval completed',
+  'integration.disconnected': 'Integration disconnected',
+};
+
+interface WebhookEndpoint {
+  id: string;
+  name: string;
+  url: string;
+  description: string | null;
+  secretHint: string;
+  events: string[];
+  isEnabled: boolean;
+  lastDeliveryAt: string | null;
+  lastStatus: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+interface WebhookDelivery {
+  id: string;
+  endpointName: string;
+  endpointUrl: string;
+  eventId: string;
+  eventType: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  responseStatus: number | null;
+  responseBody: string | null;
+  error: string | null;
+  durationMs: number | null;
+  nextAttemptAt: string | null;
+  deliveredAt: string | null;
+  createdAt: string;
+  payload: Record<string, unknown>;
+}
+
+function WebhooksPanel() {
+  const { can } = useAuth();
+  const queryClient = useQueryClient();
+  const { push } = useToast();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [selectedEvents, setSelectedEvents] = useState<string[]>([]);
+  const [newSecret, setNewSecret] = useState<string | null>(null);
+  const [secretEndpoint, setSecretEndpoint] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<WebhookEndpoint | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'failed' | 'retrying' | 'success'>('all');
+  const [inspect, setInspect] = useState<WebhookDelivery | null>(null);
+
+  const endpointsQuery = useQuery<{
+    endpoints: WebhookEndpoint[];
+    stats: { total: number; success: number; failing: number; endpoints: number };
+    events: string[];
+  }>({
+    queryKey: ['webhooks'],
+    queryFn: () => api('/webhooks'),
+  });
+
+  const deliveriesQuery = useQuery<{
+    deliveries: WebhookDelivery[];
+    stats: { total: number; success: number; failing: number; endpoints: number };
+  }>({
+    queryKey: ['webhook-deliveries', statusFilter],
+    queryFn: () => api(`/webhooks/deliveries?status=${statusFilter}&limit=100`),
+    refetchInterval: 20_000,
+  });
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+    void queryClient.invalidateQueries({ queryKey: ['webhook-deliveries'] });
+  };
+
+  const testMutation = useMutation({
+    mutationFn: (id: string) =>
+      api<{ ok: boolean; status: number | null; attempts: number; error: string | null }>(`/webhooks/${id}/test`, {
+        method: 'POST',
+        body: {},
+      }),
+    onSuccess: (result) => {
+      invalidate();
+      push({
+        tone: 'success',
+        title: 'Endpoint responded',
+        description: `HTTP ${result.status ?? '—'} · ${result.attempts} attempt${result.attempts === 1 ? '' : 's'}`,
+      });
+    },
+    onError: (err) => {
+      invalidate();
+      push({ tone: 'error', title: 'Test delivery failed', description: (err as Error).message });
+    },
+  });
+
+  const rotateMutation = useMutation({
+    mutationFn: (endpoint: WebhookEndpoint) =>
+      api<{ secret: string }>(`/webhooks/${endpoint.id}/rotate-secret`, { method: 'POST', body: {} }),
+    onSuccess: (result, endpoint) => {
+      invalidate();
+      setNewSecret(result.secret);
+      setSecretEndpoint(endpoint.name);
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not rotate secret', description: (err as Error).message }),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api(`/webhooks/${id}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      setPendingDelete(null);
+      invalidate();
+      push({ tone: 'success', title: 'Endpoint deleted' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Delete failed', description: (err as Error).message }),
+  });
+
+  const toggleMutation = useMutation({
+    mutationFn: ({ id, isEnabled }: { id: string; isEnabled: boolean }) =>
+      api(`/webhooks/${id}`, { method: 'PATCH', body: { isEnabled } }),
+    onSuccess: () => invalidate(),
+    onError: (err) => push({ tone: 'error', title: 'Could not update endpoint', description: (err as Error).message }),
+  });
+
+  const retryMutation = useMutation({
+    mutationFn: (id: string) => api(`/webhooks/deliveries/${id}/retry`, { method: 'POST', body: {} }),
+    onSuccess: () => {
+      invalidate();
+      push({ tone: 'success', title: 'Retry queued' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Retry failed', description: (err as Error).message }),
+  });
+
+  const endpoints = endpointsQuery.data?.endpoints ?? [];
+  const events = endpointsQuery.data?.events ?? Object.keys(EVENT_LABELS);
+  const stats = endpointsQuery.data?.stats ?? deliveriesQuery.data?.stats;
+  const deliveries = deliveriesQuery.data?.deliveries ?? [];
+
+  const createEndpoint = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api<{ endpoint: WebhookEndpoint; secret: string }>('/webhooks', {
+        method: 'POST',
+        body: {
+          name: String(form.get('name') ?? '').trim(),
+          url: String(form.get('url') ?? '').trim(),
+          description: String(form.get('description') ?? '').trim() || null,
+          events: selectedEvents,
+          isEnabled: true,
+        },
+      });
+      setCreateOpen(false);
+      setSelectedEvents([]);
+      setNewSecret(result.secret);
+      setSecretEndpoint(result.endpoint.name);
+      invalidate();
+    } catch (err) {
+      push({ tone: 'error', title: 'Could not create endpoint', description: (err as Error).message });
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Endpoints" value={stats?.endpoints ?? endpoints.length} icon={<Webhook className="h-4 w-4" />} />
+        <StatCard label="Deliveries" value={stats?.total ?? 0} hint="All attempts recorded" />
+        <StatCard label="Succeeded" value={stats?.success ?? 0} />
+        <StatCard label="Failing" value={stats?.failing ?? 0} hint="Failed or awaiting retry" />
+      </div>
+
+      <Card>
+        <CardHeader
+          title="Endpoints"
+          description="Each event is POSTed as JSON and signed with HMAC-SHA256 over `<timestamp>.<body>` in the x-lumo-signature header."
+          action={
+            can('webhook.write') ? (
+              <Button size="sm" variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setCreateOpen(true)}>
+                Add endpoint
+              </Button>
+            ) : null
+          }
+        />
+        <CardBody className="p-0">
+          {endpointsQuery.isLoading ? (
+            <div className="p-4">
+              <LoadingBlock lines={3} />
+            </div>
+          ) : endpointsQuery.error ? (
+            <div className="p-4">
+              <ErrorState error={endpointsQuery.error} onRetry={() => void endpointsQuery.refetch()} />
+            </div>
+          ) : endpoints.length === 0 ? (
+            <EmptyState
+              icon={<Webhook className="h-5 w-5" />}
+              title="No webhook endpoints"
+              description="Subscribe your systems to agent executions, conversations and approval events."
+              action={
+                can('webhook.write') ? (
+                  <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => setCreateOpen(true)}>
+                    Add your first endpoint
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <ul className="divide-y divide-line/60">
+              {endpoints.map((endpoint) => (
+                <li key={endpoint.id} className="px-5 py-3.5">
+                  <div className="flex flex-wrap items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-[13.5px] font-semibold text-fg">{endpoint.name}</p>
+                        <Badge tone={endpoint.isEnabled ? 'success' : 'neutral'}>
+                          {endpoint.isEnabled ? 'enabled' : 'disabled'}
+                        </Badge>
+                        {endpoint.lastStatus ? (
+                          <Badge tone={statusTone(endpoint.lastStatus)}>last: {endpoint.lastStatus}</Badge>
+                        ) : (
+                          <Badge tone="neutral">never delivered</Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate font-mono text-[11.5px] text-muted">{endpoint.url}</p>
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {endpoint.events.length === 0 ? (
+                          <Badge tone="accent">all events</Badge>
+                        ) : (
+                          endpoint.events.map((event) => (
+                            <Badge key={event} tone="neutral" className="font-mono text-[10px]">
+                              {event}
+                            </Badge>
+                          ))
+                        )}
+                        <Badge tone="neutral" className="font-mono text-[10px]">
+                          {endpoint.secretHint}
+                        </Badge>
+                      </div>
+                      {endpoint.lastError ? (
+                        <p className="mt-1 max-w-xl truncate text-[11px] text-danger">{endpoint.lastError}</p>
+                      ) : null}
+                    </div>
+                    {can('webhook.write') ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon={<Zap className="h-3.5 w-3.5" />}
+                          loading={testMutation.isPending && testMutation.variables === endpoint.id}
+                          onClick={() => testMutation.mutate(endpoint.id)}
+                        >
+                          Test
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => toggleMutation.mutate({ id: endpoint.id, isEnabled: !endpoint.isEnabled })}
+                        >
+                          {endpoint.isEnabled ? 'Disable' : 'Enable'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<RefreshCw className="h-3.5 w-3.5" />}
+                          onClick={() => rotateMutation.mutate(endpoint)}
+                        >
+                          Rotate secret
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onClick={() => setPendingDelete(endpoint)}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardBody>
+      </Card>
+
+      <Card>
+        <CardHeader
+          title="Delivery attempts"
+          description="Every attempt is stored with its response. Retries use exponential backoff up to five attempts."
+          action={
+            <Select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}
+              className="h-9 w-auto text-[12px]"
+            >
+              <option value="all">All statuses</option>
+              <option value="failed">Failed</option>
+              <option value="retrying">Retrying</option>
+              <option value="success">Succeeded</option>
+            </Select>
+          }
+        />
+        <CardBody className="p-0">
+          {deliveriesQuery.isLoading ? (
+            <div className="p-4">
+              <LoadingBlock lines={4} />
+            </div>
+          ) : deliveries.length === 0 ? (
+            <EmptyState
+              icon={<Webhook className="h-5 w-5" />}
+              title="No deliveries"
+              description="Events appear here as soon as an agent runs or a conversation starts."
+            />
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Event</Th>
+                  <Th>Endpoint</Th>
+                  <Th>Status</Th>
+                  <Th>Response</Th>
+                  <Th>Attempts</Th>
+                  <Th>When</Th>
+                  <Th />
+                </tr>
+              </thead>
+              <tbody>
+                {deliveries.map((delivery) => (
+                  <tr key={delivery.id}>
+                    <Td className="font-mono text-[11px]">{delivery.eventType}</Td>
+                    <Td className="max-w-[180px] truncate text-muted">{delivery.endpointName}</Td>
+                    <Td>
+                      <Badge tone={statusTone(delivery.status)}>{delivery.status}</Badge>
+                      {delivery.error ? (
+                        <p className="mt-0.5 max-w-[200px] truncate text-[10.5px] text-danger">{delivery.error}</p>
+                      ) : null}
+                    </Td>
+                    <Td className="font-mono text-[11px] text-muted">
+                      {delivery.responseStatus ?? '—'}
+                      {delivery.durationMs ? ` · ${delivery.durationMs}ms` : ''}
+                    </Td>
+                    <Td className="font-mono text-muted">
+                      {delivery.attempts}/{delivery.maxAttempts}
+                    </Td>
+                    <Td className="whitespace-nowrap text-muted">
+                      {timeAgo(delivery.deliveredAt ?? delivery.createdAt)}
+                      {delivery.nextAttemptAt ? (
+                        <span className="block text-[10px] text-warning">retry {timeAgo(delivery.nextAttemptAt)}</span>
+                      ) : null}
+                    </Td>
+                    <Td>
+                      <div className="flex justify-end gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => setInspect(delivery)}>
+                          Payload
+                        </Button>
+                        {can('webhook.write') && delivery.status !== 'success' ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<RefreshCw className="h-3.5 w-3.5" />}
+                            onClick={() => retryMutation.mutate(delivery.id)}
+                          >
+                            Retry
+                          </Button>
+                        ) : null}
+                      </div>
+                    </Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+        </CardBody>
+      </Card>
+
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Add webhook endpoint" size="lg">
+        <form onSubmit={createEndpoint} className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Name">
+              <Input name="name" required minLength={2} placeholder="CRM sync" />
+            </Field>
+            <Field label="Endpoint URL" description="Private addresses are blocked on the server.">
+              <Input name="url" required type="url" placeholder="https://crm.example.com/hooks/lumo" />
+            </Field>
+          </div>
+          <Field label="Description" hint="optional">
+            <Textarea name="description" rows={2} placeholder="Pushes completed agent runs into our CRM." />
+          </Field>
+          <div>
+            <p className="mb-1.5 text-[13px] font-medium text-fg">Events</p>
+            <p className="mb-2 text-[11.5px] text-muted">Leave everything unchecked to receive every event.</p>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {events.map((event) => {
+                const checked = selectedEvents.includes(event);
+                return (
+                  <label
+                    key={event}
+                    className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12px] transition-colors ${
+                      checked ? 'border-primary/40 bg-elevated' : 'border-line hover:bg-elevated/60'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(changeEvent) =>
+                        setSelectedEvents((current) =>
+                          changeEvent.target.checked ? [...current, event] : current.filter((item) => item !== event),
+                        )
+                      }
+                      className="h-3.5 w-3.5 rounded border-line"
+                    />
+                    <span className="font-mono text-[11px] text-fg">{event}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-line pt-3">
+            <Button type="button" variant="ghost" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary">
+              Create endpoint
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(newSecret)}
+        onClose={() => setNewSecret(null)}
+        title="Signing secret"
+        description={`Shown once for ${secretEndpoint ?? 'this endpoint'}. Store it with your receiver and verify every request.`}
+        size="lg"
+        footer={
+          <Button variant="primary" onClick={() => setNewSecret(null)}>
+            I saved it
+          </Button>
+        }
+      >
+        <div className="space-y-3">
+          <CodeBlock code={newSecret ?? ''} label="signing secret" />
+          <CodeBlock
+            label="verify with node"
+            code={`import crypto from 'node:crypto';
+
+const [t, v1] = req.headers['x-lumo-signature'].split(',').map((p) => p.split('=')[1]);
+const expected = crypto.createHmac('sha256', secret).update(t + '.' + rawBody).digest('hex');
+const valid = crypto.timingSafeEqual(Buffer.from(v1, 'hex'), Buffer.from(expected, 'hex'));
+if (!valid || Date.now() / 1000 - Number(t) > 300) return res.status(401).end();`}
+          />
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(inspect)}
+        onClose={() => setInspect(null)}
+        title={inspect ? `${inspect.eventType} payload` : 'Payload'}
+        description={inspect ? `${inspect.endpointName} · delivery ${inspect.id.slice(0, 8)}` : undefined}
+        size="lg"
+        footer={
+          <Button variant="outline" onClick={() => setInspect(null)}>
+            Close
+          </Button>
+        }
+      >
+        <CodeBlock code={JSON.stringify(inspect?.payload ?? {}, null, 2)} label="request body" />
+        {inspect?.responseBody ? (
+          <div className="mt-3">
+            <CodeBlock code={inspect.responseBody} label="response body" />
+          </div>
+        ) : null}
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={() => pendingDelete && deleteMutation.mutate(pendingDelete.id)}
+        loading={deleteMutation.isPending}
+        title={`Delete ${pendingDelete?.name ?? 'endpoint'}?`}
+        description="The endpoint and its delivery history are removed. Subscribers stop receiving events immediately."
+        confirmLabel="Delete endpoint"
       />
     </div>
   );

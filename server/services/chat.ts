@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { dbOne, withTenant } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
@@ -7,6 +8,7 @@ import type { ChatToolCall, ProviderMessage } from './ai/types.js';
 import { memoryContext } from './memory.js';
 import { executeTool, toolDefinitions, type RuntimeTool, type ToolExecutionResult } from './tool-engine.js';
 import { recordUsage, assertTokenBudget, assertToolBudget } from './usage.js';
+import { emitEvent } from './webhooks.js';
 
 export type ChatEvent =
   | { type: 'start'; conversationId: string; messageId: string }
@@ -57,6 +59,8 @@ interface LoopState {
   conversationId: string;
   assistantMessageId: string | null;
   emit: (event: ChatEvent) => void;
+  /** Set when the turn paused because a tool call needs human approval. */
+  paused?: boolean;
 }
 
 function buildSystemPrompt(runtime: AgentRuntime, memory: string): string {
@@ -206,12 +210,21 @@ async function runToolCalls(
       await withTenant({ orgId: input.orgId }, async (q) => {
         await q.query(`UPDATE conversations SET status = 'awaiting_approval' WHERE id = $1`, [state.conversationId]);
       });
+      state.paused = true;
       state.emit({
         type: 'approval_required',
         executionId: result.executionId,
         tool: tool.name,
         arguments: call.arguments,
         reason: 'This action needs explicit human approval before it can run.',
+      });
+      await emitEvent(input.orgId, 'approval.requested', {
+        executionId: result.executionId,
+        agentId: input.agentId,
+        conversationId: state.conversationId,
+        toolKey: tool.key,
+        toolName: tool.name,
+        arguments: call.arguments,
       });
       return { paused: true };
     }
@@ -416,12 +429,34 @@ export async function* agentStream(input: ChatTurnInput): AsyncGenerator<ChatEve
       assistantMessageId: null,
       emit,
     };
+    const executionId = randomUUID();
     emit({ type: 'start', conversationId: input.conversationId, messageId: '' });
+    await emitEvent(input.orgId, 'agent.execution.started', {
+      executionId,
+      agentId: input.agentId,
+      conversationId: input.conversationId,
+      channel: input.channel,
+      model: runtime.agent.ai_model,
+      provider: runtime.provider?.name ?? null,
+    });
     try {
       await runLoop(state);
+      await emitEvent(input.orgId, 'agent.execution.completed', {
+        executionId,
+        agentId: input.agentId,
+        conversationId: input.conversationId,
+        status: state.paused ? 'awaiting_approval' : 'completed',
+        steps: state.step,
+      });
     } catch (error) {
       const message = (error as Error).message;
       logger.warn('agent turn failed', { agentId: input.agentId, error: message });
+      await emitEvent(input.orgId, 'agent.execution.failed', {
+        executionId,
+        agentId: input.agentId,
+        conversationId: input.conversationId,
+        error: message,
+      });
       await persistMessage(input.orgId, input.conversationId, {
         role: 'assistant',
         content: '',
@@ -513,6 +548,15 @@ export async function resumeAfterApproval(
       [executionId, approved ? 'approved' : 'rejected', userId],
     );
     await q.query(`UPDATE conversations SET status = 'active' WHERE id = $1`, [execution.conversation_id]);
+  });
+
+  await emitEvent(orgId, 'approval.completed', {
+    executionId,
+    agentId: execution.agent_id,
+    conversationId: execution.conversation_id,
+    toolKey: execution.tool_key,
+    approved,
+    approvedBy: userId,
   });
 
   const ctx = {

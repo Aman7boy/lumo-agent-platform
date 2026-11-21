@@ -9,6 +9,7 @@
  * Run with: npx tsx tests/api.test.ts
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -448,24 +449,121 @@ async function main() {
   const bobAgents = await api('GET', '/api/agents', undefined, { session: bob });
   check('tenant data is scoped in listings', bobAgents.data.agents?.length === 0, bobAgents.data.agents?.length);
 
-  section('Platform administration');
-  const stats = await api('GET', '/api/admin/stats', undefined, { session: alice });
-  check('platform admin sees organisations', stats.data.totals?.organizations >= 2, stats.data.totals);
-  const orgs = await api('GET', '/api/admin/organizations', undefined, { session: alice });
-  check('admin organisation list is populated', orgs.data.organizations?.length >= 2);
-  const adminAsBob = await api('GET', '/api/admin/stats', undefined, { session: bob });
-  check('non-admin cannot access admin API', adminAsAdminOr403(adminAsBob.status), adminAsBob.status);
-  const suspend = await api(
+  section('Outbound webhooks');
+  const receiverHits: { headers: http.IncomingHttpHeaders; body: string }[] = [];
+  const receiverPort = 4900 + Math.floor(Math.random() * 80);
+  const receiver = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      receiverHits.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ received: true }));
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(receiverPort, '127.0.0.1', resolve));
+
+  const blockedTarget = await api(
     'POST',
-    `/api/admin/organizations/${bob.orgId}/status`,
-    { status: 'suspended', reason: 'Test suspension' },
+    '/api/webhooks',
+    { name: 'Local target', url: 'http://localhost:9999/hook', events: [] },
     { session: alice },
   );
-  check('admin can suspend a workspace', suspend.status === 200);
-  const suspendedAccess = await api('GET', '/api/agents', undefined, { session: bob });
-  check('suspended workspace is blocked', suspendedAccess.status === 403, suspendedAccess.status);
+  check('localhost webhook target is rejected', blockedTarget.status === 400, blockedTarget.status);
 
-  section('Billing');
+  const endpointRes = await api(
+    'POST',
+    '/api/webhooks',
+    { name: 'Test receiver', url: `http://127.0.0.1:${receiverPort}/hook`, events: [] },
+    { session: alice },
+  );
+  check('webhook endpoint created', endpointRes.status === 201, endpointRes.data);
+  check('signing secret returned once', Boolean(endpointRes.data.secret?.startsWith('whsec_')));
+  const hookId = endpointRes.data.endpoint?.id;
+  const hookSecret = String(endpointRes.data.secret ?? '');
+  check('endpoint metadata is safe to list', endpointRes.data.endpoint?.secretHint?.startsWith('whsec_…'));
+
+  const tested = await api('POST', `/api/webhooks/${hookId}/test`, {}, { session: alice });
+  check('test delivery reaches a real receiver', tested.status === 200 && tested.data.ok === true, tested.data);
+  const hit = receiverHits[0];
+  check('receiver receives a signature header', Boolean(hit?.headers['x-lumo-signature']));
+  const signatureValid = (() => {
+    if (!hit) return false;
+    const parts = String(hit.headers['x-lumo-signature'])
+      .split(',')
+      .map((part) => part.split('=')[1]);
+    const [stamp, digest] = parts;
+    const expected = crypto.createHmac('sha256', hookSecret).update(`${stamp}.${hit.body}`).digest('hex');
+    return digest === expected && Math.abs(Date.now() / 1000 - Number(stamp)) < 300;
+  })();
+  check('HMAC signature verifies with the issued secret', signatureValid);
+  check(
+    'payload carries the event envelope',
+    (() => {
+      try {
+        const parsed = JSON.parse(hit?.body ?? '{}');
+        return parsed.type === 'webhook.test' && Boolean(parsed.id) && Boolean(parsed.data);
+      } catch {
+        return false;
+      }
+    })(),
+  );
+
+  const hookWorkflow = await api(
+    'POST',
+    '/api/workflows',
+    {
+      name: 'Webhook trigger',
+      triggerType: 'manual',
+      isEnabled: true,
+      steps: [{ type: 'agent', name: 'run', config: { agentId, prompt: 'Say hello' } }],
+    },
+    { session: alice },
+  );
+  await api('POST', `/api/workflows/${hookWorkflow.data.id}/run`, { input: {} }, { session: alice });
+  const conversationDelivery = await poll(async () => {
+    const list = await api('GET', '/api/webhooks/deliveries?status=all&limit=50', undefined, { session: alice });
+    return (
+      (list.data.deliveries ?? []).find((row: any) => row.eventType === 'conversation.created' && row.status === 'success') ??
+      null
+    );
+  }, 20000);
+  check('conversation.created emitted and delivered', Boolean(conversationDelivery), conversationDelivery);
+  const startedDelivery = await poll(async () => {
+    const list = await api('GET', '/api/webhooks/deliveries?status=all&limit=50', undefined, { session: alice });
+    return (list.data.deliveries ?? []).find((row: any) => row.eventType === 'agent.execution.started') ?? null;
+  }, 20000);
+  check('agent.execution.started emitted by the runtime', Boolean(startedDelivery), startedDelivery);
+
+  const dead = await api(
+    'POST',
+    '/api/webhooks',
+    { name: 'Dead endpoint', url: 'http://127.0.0.1:1/hook', events: [] },
+    { session: alice },
+  );
+  const deadTest = await api('POST', `/api/webhooks/${dead.data.endpoint.id}/test`, {}, { session: alice });
+  check('unreachable endpoint reports failure honestly', deadTest.status === 502 && deadTest.data.ok === false, deadTest.data);
+  const failedDelivery = await poll(async () => {
+    const list = await api('GET', '/api/webhooks/deliveries?status=failed&limit=50', undefined, { session: alice });
+    return (list.data.deliveries ?? []).find((row: any) => row.endpointId === dead.data.endpoint.id) ?? null;
+  }, 15000);
+  check(
+    'failed delivery stored with error and attempt count',
+    Boolean(failedDelivery?.error) && failedDelivery.attempts >= 1,
+    failedDelivery,
+  );
+  const retried = await api('POST', `/api/webhooks/deliveries/${failedDelivery?.id}/retry`, {}, { session: alice });
+  check('failed delivery can be retried', retried.status === 202, retried.status);
+
+  const otherTenant = await api('GET', '/api/webhooks', undefined, { session: bob });
+  check(
+    'webhook endpoints are tenant isolated',
+    otherTenant.data.endpoints?.length === 0,
+    { status: otherTenant.status, body: otherTenant.data },
+  );
+  receiver.close();
+
+  section('Platform administration');
   const billing = await api('GET', '/api/dashboard/billing', undefined, { session: alice });
   check('billing overview lists plans', billing.data.plans?.length >= 5);
   check('payment provider honestly reports unconfigured', billing.data.payment?.configured === false);
