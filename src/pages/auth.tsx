@@ -131,11 +131,11 @@ export function LoginPage() {
 
   return (
     <AuthShell
-      title="Sign in to Nexus"
+      title="Sign in to Lumo"
       subtitle="Continue to your agents, conversations and workspace settings."
       footer={
         <>
-          New to Nexus?{' '}
+          New to Lumo?{' '}
           <Link to="/register" className="font-medium text-primary hover:underline">
             Create a workspace
           </Link>
