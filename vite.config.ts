@@ -46,6 +46,12 @@ export default defineConfig({
       '/health': { target: API_TARGET, changeOrigin: true },
     },
   },
+  // Pre-bundle the heavier client deps at startup. Otherwise Vite discovers
+  // them mid-navigation, returns 503 while re-optimizing and forces a full
+  // reload (a blank frame) on the first load of pages such as /login.
+  optimizeDeps: {
+    include: ['recharts', 'react-markdown', 'remark-gfm'],
+  },
   build: {
     outDir: 'dist/client',
     emptyOutDir: true,
