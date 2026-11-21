@@ -30,11 +30,11 @@ function AuthShell({
 }) {
   return (
     <div className="grid min-h-dvh bg-ink lg:grid-cols-[1fr_1.05fr]">
-      <div className="relative hidden overflow-hidden border-r border-line bg-[#0a0e0b] p-10 lg:flex lg:flex-col">
+      <div className="relative hidden overflow-hidden border-r border-line bg-[#FAFAFA] p-10 lg:flex lg:flex-col">
         <div className="pointer-events-none absolute inset-0 grid-lines opacity-30" />
         <div
           className="pointer-events-none absolute -left-20 top-1/3 h-72 w-72 rounded-full opacity-25 blur-[100px]"
-          style={{ background: 'radial-gradient(circle, #39FF14, transparent 70%)' }}
+          style={{ background: 'radial-gradient(circle, #111111, transparent 70%)' }}
         />
         <Link to="/" className="relative">
           <Logo />
@@ -361,7 +361,7 @@ export function OnboardingPage() {
             { icon: <Bot className="h-3.5 w-3.5" />, title: 'Agents', body: 'Build from a template or scratch.' },
             { icon: <ShieldCheck className="h-3.5 w-3.5" />, title: 'Isolation', body: 'PostgreSQL RLS per workspace.' },
           ].map((item) => (
-            <div key={item.title} className="rounded-lg border border-line bg-[#0c110d] p-3">
+            <div key={item.title} className="rounded-lg border border-line bg-[#FFFFFF] p-3">
               <span className="text-primary">{item.icon}</span>
               <p className="mt-2 text-[12px] font-medium text-fg">{item.title}</p>
               <p className="mt-0.5 text-[11px] text-muted">{item.body}</p>
@@ -453,7 +453,7 @@ export function InvitePage() {
             </p>
           ) : !me?.user ? (
             <div className="space-y-2">
-              <div className={cn('rounded-lg border border-line bg-[#0c110d] px-3 py-2 text-[12.5px] text-muted')}>
+              <div className={cn('rounded-lg border border-line bg-[#FFFFFF] px-3 py-2 text-[12.5px] text-muted')}>
                 Sign in with <span className="text-fg">{invite.email}</span> to accept this invitation.
               </div>
               <div className="flex gap-2">

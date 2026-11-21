@@ -120,8 +120,8 @@ const FAQS = [
 
 function HeroMock() {
   return (
-    <div className="relative overflow-hidden rounded-xl border border-line bg-surface shadow-[0_30px_80px_-40px_rgba(57,255,20,0.35)]">
-      <div className="flex items-center gap-2 border-b border-line bg-[#0c110d] px-4 py-2.5">
+    <div className="relative overflow-hidden rounded-xl border border-line bg-surface shadow-[0_30px_80px_-40px_rgba(17,17,17,0.35)]">
+      <div className="flex items-center gap-2 border-b border-line bg-[#FFFFFF] px-4 py-2.5">
         <span className="h-2 w-2 rounded-full bg-primary/70" />
         <span className="text-[11px] font-medium tracking-wide text-muted">Agent builder</span>
         <span className="ml-auto rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
@@ -135,12 +135,12 @@ function HeroMock() {
             <p className="mt-1 text-sm font-semibold text-fg">Northwind Support</p>
             <p className="text-[12px] text-muted">Customer support · answers from policy docs</p>
           </div>
-          <div className="rounded-lg border border-line bg-[#0c110d] p-2.5">
+          <div className="rounded-lg border border-line bg-[#FFFFFF] p-2.5">
             <p className="text-[10px] uppercase tracking-widest text-muted">Model</p>
             <p className="mt-1 font-mono text-[12px] text-fg">anthropic / claude-sonnet-4</p>
             <p className="mt-1 text-[11px] text-muted">temperature 0.4 · max 1024 tokens</p>
           </div>
-          <div className="rounded-lg border border-line bg-[#0c110d] p-2.5">
+          <div className="rounded-lg border border-line bg-[#FFFFFF] p-2.5">
             <p className="text-[10px] uppercase tracking-widest text-muted">Tools</p>
             <ul className="mt-1.5 space-y-1 text-[12px]">
               {['knowledge_search', 'memory_save', 'http_request → orders-api'].map((tool) => (
@@ -152,7 +152,7 @@ function HeroMock() {
             </ul>
           </div>
         </div>
-        <div className="rounded-lg border border-line bg-[#0c110d] p-3">
+        <div className="rounded-lg border border-line bg-[#FFFFFF] p-3">
           <div className="flex items-center gap-2 border-b border-line pb-2">
             <span className="flex h-6 w-6 items-center justify-center rounded-md border border-primary/30 bg-primary/10 text-primary">
               <Bot className="h-3 w-3" />
@@ -177,7 +177,7 @@ function HeroMock() {
           </div>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-line bg-[#0c110d] px-4 py-2">
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-line bg-[#FFFFFF] px-4 py-2">
         {CHANNELS.slice(0, 4).map((channel) => (
           <span key={channel} className="rounded border border-line px-1.5 py-0.5 text-[10px] text-muted">
             {channel}
@@ -321,7 +321,7 @@ export default function LandingPage() {
         <div className="pointer-events-none absolute inset-0 grid-lines opacity-40" />
         <div
           className="pointer-events-none absolute left-1/2 top-0 h-[420px] w-[820px] -translate-x-1/2 rounded-full opacity-30 blur-[120px]"
-          style={{ background: 'radial-gradient(circle, rgba(57,255,20,0.35), transparent 65%)' }}
+          style={{ background: 'radial-gradient(circle, rgba(17,17,17,0.35), transparent 65%)' }}
         />
         <div className="relative mx-auto grid max-w-6xl gap-12 px-5 pb-20 pt-16 lg:grid-cols-[1.05fr_1fr] lg:items-center lg:pt-24">
           <div>
@@ -364,7 +364,7 @@ export default function LandingPage() {
       </section>
 
       {/* feature grid */}
-      <section id="platform" className="border-t border-line bg-[#0a0e0b] py-20">
+      <section id="platform" className="border-t border-line bg-[#FAFAFA] py-20">
         <div className="mx-auto max-w-6xl px-5">
           <div className="max-w-2xl">
             <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">The platform</p>
@@ -445,7 +445,7 @@ export default function LandingPage() {
                 </div>
               ))}
             </dl>
-            <p className="mt-4 rounded-lg border border-line bg-[#0c110d] px-3 py-2 text-[11px] leading-relaxed text-muted">
+            <p className="mt-4 rounded-lg border border-line bg-[#FFFFFF] px-3 py-2 text-[11px] leading-relaxed text-muted">
               Test connection and model discovery run server-side. Keys are never returned to the browser — only the masked
               hint shown above.
             </p>
@@ -454,7 +454,7 @@ export default function LandingPage() {
       </section>
 
       {/* how it works */}
-      <section id="how" className="border-t border-line bg-[#0a0e0b] py-20">
+      <section id="how" className="border-t border-line bg-[#FAFAFA] py-20">
         <div className="mx-auto max-w-6xl px-5">
           <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">How it works</p>
           <h2 className="mt-2.5 text-3xl font-semibold tracking-tight text-fg">From zero to a deployed agent</h2>
@@ -520,7 +520,7 @@ export default function LandingPage() {
       </section>
 
       {/* security */}
-      <section className="border-t border-line bg-[#0a0e0b] py-16">
+      <section className="border-t border-line bg-[#FAFAFA] py-16">
         <div className="mx-auto grid max-w-6xl gap-6 px-5 sm:grid-cols-3">
           {[
             { icon: <Database className="h-4 w-4" />, title: 'Row level security', body: 'PostgreSQL RLS policies bind every tenant query to one workspace id.' },
@@ -570,7 +570,7 @@ export default function LandingPage() {
       </section>
 
       {/* faq */}
-      <section id="faq" className="border-t border-line bg-[#0a0e0b] py-20">
+      <section id="faq" className="border-t border-line bg-[#FAFAFA] py-20">
         <div className="mx-auto max-w-3xl px-5">
           <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">FAQ</p>
           <h2 className="mt-2.5 text-3xl font-semibold tracking-tight text-fg">Questions engineers ask</h2>

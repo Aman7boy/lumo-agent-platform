@@ -45,7 +45,7 @@ interface Overview {
   limits: { agents: number | null; members: number | null };
 }
 
-function SeriesChart({ series, metric, color = '#39FF14' }: { series: Overview['series']; metric: 'tokens' | 'conversations' | 'toolExecutions'; color?: string }) {
+function SeriesChart({ series, metric, color = '#111111' }: { series: Overview['series']; metric: 'tokens' | 'conversations' | 'toolExecutions'; color?: string }) {
   const values = series.map((point) => Number(point[metric] ?? 0));
   const max = Math.max(...values, 1);
   const width = 560;
@@ -72,7 +72,7 @@ function SeriesChart({ series, metric, color = '#39FF14' }: { series: Overview['
           </linearGradient>
         </defs>
         {[0.25, 0.5, 0.75].map((ratio) => (
-          <line key={ratio} x1="0" y1={height * ratio} x2={width} y2={height * ratio} stroke="#26332A" strokeWidth="1" strokeDasharray="3 4" />
+          <line key={ratio} x1="0" y1={height * ratio} x2={width} y2={height * ratio} stroke="#E5E5E5" strokeWidth="1" strokeDasharray="3 4" />
         ))}
         <path d={area} fill={`url(#fill-${metric})`} />
         <path d={line} fill="none" stroke={color} strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />
@@ -224,8 +224,8 @@ export default function OverviewPage() {
               />
               <CardBody className="grid gap-6 sm:grid-cols-2">
                 <SeriesChart series={data.series} metric="tokens" />
-                <SeriesChart series={data.series} metric="conversations" color="#B7FF4A" />
-                <SeriesChart series={data.series} metric="toolExecutions" color="#8FA89A" />
+                <SeriesChart series={data.series} metric="conversations" color="#242424" />
+                <SeriesChart series={data.series} metric="toolExecutions" color="#9CA3AF" />
                 <div className="space-y-3">
                   <p className="text-[13px] font-medium text-fg">Channels</p>
                   {data.channels.length ? (

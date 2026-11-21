@@ -183,7 +183,7 @@ const EMPTY_DRAFT = {
   maxMessages: 20,
   allowTools: true,
   template: '' as string,
-  avatarColor: '#39FF14',
+  avatarColor: '#111111',
   tools: [] as { toolId: string; requiresApproval: boolean | null }[],
   knowledgeIds: [] as string[],
   channel: '' as '' | 'link' | 'widget',
@@ -346,7 +346,7 @@ function TemplatePicker({ onPick, onBlank }: { onPick: (template: Template) => v
           ))}
           <button
             onClick={onBlank}
-            className="flex min-h-[132px] flex-col items-center justify-center rounded-xl border border-dashed border-line bg-[#0c110d] p-4 text-center transition-colors hover:border-primary/40"
+            className="flex min-h-[132px] flex-col items-center justify-center rounded-xl border border-dashed border-line bg-[#FFFFFF] p-4 text-center transition-colors hover:border-primary/40"
           >
             <Plus className="h-5 w-5 text-primary" />
             <p className="mt-2 text-[13px] font-medium text-fg">Start from scratch</p>
@@ -681,7 +681,7 @@ export default function AgentBuilderPage() {
                   <div>
                     <Label hint="Used for the avatar and widget accent">Accent colour</Label>
                     <div className="flex flex-wrap gap-2">
-                      {['#39FF14', '#B7FF4A', '#8FA89A', '#E5E7E4', '#FFC94A', '#FF5C5C'].map((color) => (
+                      {['#111111', '#242424', '#9CA3AF', '#E5E5E5', '#B45309', '#B42318'].map((color) => (
                         <button
                           key={color}
                           type="button"
@@ -768,7 +768,7 @@ export default function AgentBuilderPage() {
                         step={0.05}
                         value={draft.temperature}
                         onChange={(event) => update('temperature', Number(event.target.value))}
-                        className="mt-3 w-full accent-[#39FF14]"
+                        className="mt-3 w-full accent-[#111111]"
                       />
                     </Field>
                     <Field label="Max tokens" htmlFor="maxTokens">
@@ -791,7 +791,7 @@ export default function AgentBuilderPage() {
                     </Field>
                   </div>
                   {draft.aiProviderId ? (
-                    <div className="rounded-lg border border-line bg-[#0c110d] p-3">
+                    <div className="rounded-lg border border-line bg-[#FFFFFF] p-3">
                       <p className="text-[11px] uppercase tracking-wide text-muted">Selected connection</p>
                       <p className="mt-1 font-mono text-[12px] text-fg">
                         {usableProviders.find((provider) => provider.id === draft.aiProviderId)?.name ?? 'Provider'} ·{' '}
@@ -864,7 +864,7 @@ export default function AgentBuilderPage() {
                       tools.map((tool) => {
                         const attached = draft.tools.find((item) => item.toolId === tool.id);
                         return (
-                          <div key={tool.id} className="rounded-lg border border-line bg-[#0c110d] px-3 py-2.5">
+                          <div key={tool.id} className="rounded-lg border border-line bg-[#FFFFFF] px-3 py-2.5">
                             <div className="flex items-start gap-3">
                               <input
                                 type="checkbox"
@@ -876,7 +876,7 @@ export default function AgentBuilderPage() {
                                     update('tools', draft.tools.filter((item) => item.toolId !== tool.id));
                                   }
                                 }}
-                                className="mt-0.5 h-4 w-4 accent-[#39FF14]"
+                                className="mt-0.5 h-4 w-4 accent-[#111111]"
                                 id={`tool-${tool.id}`}
                               />
                               <label htmlFor={`tool-${tool.id}`} className="min-w-0 flex-1 cursor-pointer">
@@ -945,7 +945,7 @@ export default function AgentBuilderPage() {
                       knowledge.map((source) => (
                         <label
                           key={source.id}
-                          className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-line bg-[#0c110d] px-3 py-2"
+                          className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-line bg-[#FFFFFF] px-3 py-2"
                         >
                           <input
                             type="checkbox"
@@ -954,7 +954,7 @@ export default function AgentBuilderPage() {
                               if (event.target.checked) update('knowledgeIds', [...draft.knowledgeIds, source.id]);
                               else update('knowledgeIds', draft.knowledgeIds.filter((id) => id !== source.id));
                             }}
-                            className="h-4 w-4 accent-[#39FF14]"
+                            className="h-4 w-4 accent-[#111111]"
                           />
                           <span className="min-w-0 flex-1 truncate text-[12.5px] text-fg">{source.name}</span>
                           <Badge tone={statusTone(source.status)}>{source.status}</Badge>
@@ -1030,7 +1030,7 @@ export default function AgentBuilderPage() {
                         step={0.1}
                         value={draft.voiceSpeed}
                         onChange={(event) => update('voiceSpeed', Number(event.target.value))}
-                        className="mt-3 w-full accent-[#39FF14]"
+                        className="mt-3 w-full accent-[#111111]"
                       />
                     </Field>
                     <Field label="Language" htmlFor="voiceLanguage">
@@ -1038,7 +1038,7 @@ export default function AgentBuilderPage() {
                     </Field>
                   </div>
                   {existing ? (
-                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-[#0c110d] p-3">
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-[#FFFFFF] p-3">
                       <Button
                         size="sm"
                         variant="outline"
@@ -1083,7 +1083,7 @@ export default function AgentBuilderPage() {
                             'rounded-lg border p-3 text-left transition-colors',
                             draft.memoryMode === option.id
                               ? 'border-primary/50 bg-primary/[0.06]'
-                              : 'border-line bg-[#0c110d] hover:border-line/80',
+                              : 'border-line bg-[#FFFFFF] hover:border-line/80',
                           )}
                         >
                           <p className="text-[12.5px] font-medium text-fg">{option.title}</p>
@@ -1140,7 +1140,7 @@ export default function AgentBuilderPage() {
                         onClick={() => update('channel', option.id as Draft['channel'])}
                         className={cn(
                           'rounded-lg border p-3 text-left transition-colors',
-                          draft.channel === option.id ? 'border-primary/50 bg-primary/[0.06]' : 'border-line bg-[#0c110d]',
+                          draft.channel === option.id ? 'border-primary/50 bg-primary/[0.06]' : 'border-line bg-[#FFFFFF]',
                         )}
                       >
                         <p className="text-[12.5px] font-medium text-fg">{option.title}</p>
@@ -1149,7 +1149,7 @@ export default function AgentBuilderPage() {
                     ))}
                   </div>
 
-                  <div className="rounded-lg border border-line bg-[#0c110d] p-3 text-[12px]">
+                  <div className="rounded-lg border border-line bg-[#FFFFFF] p-3 text-[12px]">
                     <p className="font-medium text-fg">Readiness</p>
                     <ul className="mt-1.5 space-y-1">
                       {[
@@ -1372,7 +1372,7 @@ export default function AgentBuilderPage() {
                 ['Tool executions', detailQuery.data?.stats.toolExecutions ?? 0],
                 ['Last activity', timeAgo(detailQuery.data?.stats.lastActivityAt)],
               ].map(([label, value]) => (
-                <div key={String(label)} className="rounded-lg border border-line bg-[#0c110d] p-3">
+                <div key={String(label)} className="rounded-lg border border-line bg-[#FFFFFF] p-3">
                   <p className="text-[11px] uppercase tracking-wide text-muted">{label}</p>
                   <p className="mt-1 text-[15px] font-semibold text-fg">{value}</p>
                 </div>
@@ -1448,7 +1448,7 @@ function AgentMemory({ agentId }: { agentId: string }) {
   return (
     <CardBody className="space-y-2">
       {data.memories.map((memory) => (
-        <div key={memory.id} className="rounded-lg border border-line bg-[#0c110d] px-3 py-2">
+        <div key={memory.id} className="rounded-lg border border-line bg-[#FFFFFF] px-3 py-2">
           <div className="flex items-center gap-2">
             <Badge tone="neutral">{memory.scope}</Badge>
             <span className="font-mono text-[11px] text-fg">{memory.key}</span>

@@ -47,7 +47,7 @@ const nextId = () => `m${Date.now()}_${counter++}`;
 export function ChatPanel({
   endpoint,
   agentName = 'Agent',
-  agentColor = '#39FF14',
+  agentColor = '#111111',
   greeting,
   conversationId: initialConversationId,
   onConversation,
@@ -262,7 +262,7 @@ export function ChatPanel({
                   {entry.tools.map((tool, index) => (
                     <div
                       key={`${tool.name}-${index}`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-[#0c110d] px-2 py-1 font-mono text-[10.5px]"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-[#FFFFFF] px-2 py-1 font-mono text-[10.5px]"
                     >
                       {tool.status === 'running' ? (
                         <Loader2 className="h-2.5 w-2.5 animate-spin text-warning" />
@@ -286,7 +286,7 @@ export function ChatPanel({
                       ? 'rounded-br-sm bg-elevated text-fg'
                       : entry.error
                         ? 'border border-danger/30 bg-danger/5 text-fg'
-                        : 'border border-line bg-[#0c110d] text-fg',
+                        : 'border border-line bg-[#FFFFFF] text-fg',
                   )}
                 >
                   {entry.role === 'assistant' && !entry.error ? (
@@ -345,7 +345,7 @@ export function ChatPanel({
 
       <div className="border-t border-line p-3">
         {file ? (
-          <div className="mb-2 flex items-center gap-2 rounded-md border border-line bg-[#0c110d] px-2 py-1.5 text-[11px] text-muted">
+          <div className="mb-2 flex items-center gap-2 rounded-md border border-line bg-[#FFFFFF] px-2 py-1.5 text-[11px] text-muted">
             <Paperclip className="h-3 w-3" />
             <span className="min-w-0 flex-1 truncate">{file.name}</span>
             <button onClick={() => setFile(null)} aria-label="Remove attachment">
@@ -366,7 +366,7 @@ export function ChatPanel({
               }}
               rows={1}
               placeholder={`Message ${agentName}…`}
-              className="max-h-32 min-h-[40px] w-full resize-none rounded-lg border border-line bg-[#0c110d] px-3 py-2.5 pr-9 text-[13px] text-fg placeholder:text-muted/60 focus:border-primary/50 focus:outline-none"
+              className="max-h-32 min-h-[40px] w-full resize-none rounded-lg border border-line bg-[#FFFFFF] px-3 py-2.5 pr-9 text-[13px] text-fg placeholder:text-muted/60 focus:border-primary/50 focus:outline-none"
             />
             <input
               ref={fileInput}

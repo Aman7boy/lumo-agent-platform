@@ -28,8 +28,8 @@ const BUTTON_BASE =
   'inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-ink disabled:cursor-not-allowed disabled:opacity-50 select-none whitespace-nowrap';
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary: 'bg-primary text-ink hover:bg-primary-soft shadow-[0_0_0_1px_rgba(57,255,20,0.25)]',
-  secondary: 'bg-elevated text-fg border border-line hover:border-[#33463a] hover:bg-[#1d2620]',
+  primary: 'bg-primary text-ink hover:bg-primary-soft shadow-[0_0_0_1px_rgba(17,17,17,0.25)]',
+  secondary: 'bg-elevated text-fg border border-line hover:border-[#D4D4D4] hover:bg-[#F0F0F0]',
   ghost: 'text-muted hover:text-fg hover:bg-elevated',
   danger: 'bg-danger/10 text-danger border border-danger/30 hover:bg-danger/20',
   outline: 'border border-line text-fg hover:bg-elevated',
@@ -65,7 +65,7 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
 /* ---------------------------------- inputs --------------------------------- */
 
 const FIELD_BASE =
-  'w-full rounded-lg border border-line bg-[#0c110d] px-3 text-sm text-fg placeholder:text-muted/60 transition-colors focus:border-primary/60 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60';
+  'w-full rounded-lg border border-line bg-[#FFFFFF] px-3 text-sm text-fg placeholder:text-muted/60 transition-colors focus:border-primary/60 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60';
 
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input className={cn(FIELD_BASE, 'h-10', className)} {...rest} />;
@@ -77,7 +77,7 @@ export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
 
 export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select className={cn(FIELD_BASE, 'h-10 appearance-none bg-[#0c110d] pr-8', className)} {...rest}>
+    <select className={cn(FIELD_BASE, 'h-10 appearance-none bg-[#FFFFFF] pr-8', className)} {...rest}>
       {children}
     </select>
   );
@@ -307,7 +307,7 @@ export function Modal({
   const width = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl', xl: 'max-w-5xl' }[size];
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-4 py-10 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 py-10 backdrop-blur-sm">
       <div
         role="dialog"
         aria-modal="true"
@@ -564,9 +564,9 @@ export function Avatar({ name, color, size = 36 }: { name: string; color?: strin
       style={{
         width: size,
         height: size,
-        borderColor: `${color ?? '#39FF14'}44`,
-        background: `${color ?? '#39FF14'}18`,
-        color: color ?? '#39FF14',
+        borderColor: `${color ?? '#111111'}44`,
+        background: `${color ?? '#111111'}18`,
+        color: color ?? '#111111',
         fontSize: size * 0.36,
       }}
     >
@@ -587,7 +587,7 @@ export function CodeBlock({ code, label, className }: { code: string; label?: st
     }
   };
   return (
-    <div className={cn('overflow-hidden rounded-lg border border-line bg-[#0c110d]', className)}>
+    <div className={cn('overflow-hidden rounded-lg border border-line bg-[#FFFFFF]', className)}>
       <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-1.5">
         <span className="truncate font-mono text-[11px] text-muted">{label ?? 'code'}</span>
         <button
@@ -633,9 +633,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             className={cn(
               'pointer-events-auto animate-fade-up rounded-lg border px-4 py-3 shadow-xl backdrop-blur',
               toast.tone === 'error'
-                ? 'border-danger/40 bg-[#1a0f0f]/95'
+                ? 'border-danger/40 bg-[#FFFFFF]/95'
                 : toast.tone === 'success'
-                  ? 'border-primary/30 bg-[#0e150f]/95'
+                  ? 'border-primary/30 bg-[#FFFFFF]/95'
                   : 'border-line bg-surface/95',
             )}
           >

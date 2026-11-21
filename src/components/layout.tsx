@@ -233,7 +233,7 @@ function UserMenu() {
   return (
     <div className="relative" ref={ref}>
       <button onClick={() => setOpen((value) => !value)} className="flex items-center gap-2 rounded-lg p-1 hover:bg-elevated">
-        <Avatar name={me.user.name} color="#39FF14" size={30} />
+        <Avatar name={me.user.name} color="#111111" size={30} />
         <ChevronDown className="hidden h-3 w-3 text-muted sm:block" />
       </button>
       {open ? (
@@ -282,7 +282,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
       {/* sidebar */}
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-40 flex w-[248px] flex-col border-r border-line bg-[#0b100c] transition-transform lg:translate-x-0',
+          'fixed inset-y-0 left-0 z-40 flex w-[248px] flex-col border-r border-line bg-[#FAFAFA] transition-transform lg:translate-x-0',
           mobileOpen ? 'translate-x-0' : '-translate-x-full',
         )}
       >
@@ -372,7 +372,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
       </aside>
 
       {mobileOpen ? (
-        <div className="fixed inset-0 z-30 bg-black/60 lg:hidden" onClick={() => setMobileOpen(false)} aria-hidden />
+        <div className="fixed inset-0 z-30 bg-black/30 lg:hidden" onClick={() => setMobileOpen(false)} aria-hidden />
       ) : null}
 
       <div className="lg:pl-[248px]">
