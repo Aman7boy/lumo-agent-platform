@@ -7,7 +7,7 @@ import { startWorker, stopWorker } from './services/jobs.js';
 import { logger } from './lib/logger.js';
 
 async function main() {
-  logger.info('starting nexus api', { env: config.env, port: config.port });
+  logger.info('starting lumo api', { env: config.env, port: config.port });
   await initDb();
   await runMigrations();
   startWorker();

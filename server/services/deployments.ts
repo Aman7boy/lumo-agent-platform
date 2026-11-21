@@ -306,7 +306,7 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
 
   const approval = events.find((event) => event.type === 'approval_required');
   const body = approval
-    ? 'This request needs approval in the Nexus dashboard before it can run. A workspace member has been notified.'
+    ? 'This request needs approval in the Lumo dashboard before it can run. A workspace member has been notified.'
     : reply.trim() || 'I could not produce a reply.';
 
   const token = decryptSecret(deployment.secret_enc);

@@ -209,7 +209,7 @@ export const widgetScriptHandler = (_req: any, res: any) => {
     res.send(`(function () {
   var current = document.currentScript;
   var key = current && current.getAttribute('data-agent-key');
-  if (!key) { console.warn('[Nexus] widget: data-agent-key attribute is missing'); return; }
+  if (!key) { console.warn('[Lumo] widget: data-agent-key attribute is missing'); return; }
   var accent = current.getAttribute('data-color') || '#39FF14';
   var label = current.getAttribute('data-label') || 'Chat with us';
   var base = current.src ? new URL(current.src).origin : window.location.origin;
