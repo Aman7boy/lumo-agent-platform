@@ -10,14 +10,24 @@ const API_TARGET = process.env.API_PROXY_TARGET ?? 'http://127.0.0.1:4000';
  * is not rejected by Vite's host check (403 "This host is not allowed").
  */
 function previewAllowedHosts(): string[] | undefined {
-  const raw = process.env.PREVIEW_ORIGIN;
-  if (!raw) return undefined;
-  try {
-    const hostname = new URL(raw.includes('://') ? raw : `https://${raw}`).hostname;
-    return hostname ? [hostname] : undefined;
-  } catch {
-    return undefined;
+  const hosts = new Set<string>();
+  const sources = [
+    process.env.PREVIEW_ORIGIN,
+    process.env.PREVIEW_HOST,
+    process.env.PREVIEW_HOSTNAME,
+    process.env.FREEBUFF_PREVIEW_ORIGIN,
+    process.env.APP_ORIGIN,
+  ];
+  for (const raw of sources) {
+    if (!raw) continue;
+    try {
+      const hostname = new URL(raw.includes('://') ? raw : `https://${raw}`).hostname;
+      if (hostname) hosts.add(hostname);
+    } catch {
+      // Ignore malformed values; Vite falls back to its own defaults.
+    }
   }
+  return hosts.size > 0 ? [...hosts] : undefined;
 }
 
 export default defineConfig({
