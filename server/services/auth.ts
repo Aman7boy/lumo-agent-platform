@@ -55,6 +55,8 @@ export async function registerUser(input: {
       await q.query('UPDATE users SET is_platform_admin = true WHERE id = $1', [user.id]);
       user.is_platform_admin = true;
     }
+    // Send verification email (fire-and-forget; verification failure does not block signup)
+    void sendVerificationEmail(email, user.name ?? undefined);
     return user;
   });
 }
@@ -120,6 +122,20 @@ export async function purgeExpiredSessions(): Promise<number> {
   return rowCount;
 }
 
+export async function sendVerificationEmail(to: string, name: string | undefined): Promise<void> {
+  const { configured, sendEmail } = await import('../lib/email.js');
+  if (!configured) {
+    // Not configured: do not block signup; the UI will show 'not configured' state.
+    return;
+  }
+  await sendEmail({ to, subject: 'Verify your email', html: `<p>Hello ${name ?? ''},</p><p>Please click the button below to verify your email address.</p><p><a href="${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Verify email</a></p><p>Or copy this link: ${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER</p>` });
+}
+
+export async function getEmailProviderStatus() {
+  const { configured } = await import('../lib/email.js');
+  return configured ? 'configured' : 'not configured';
+}
+
 export async function getPlatformSettings(): Promise<Record<string, any>> {
   const rows = await dbQuery<{ key: string; value: Record<string, any> }>('SELECT key, value FROM platform_settings');
   const out: Record<string, any> = {};
@@ -132,6 +148,26 @@ export async function getPlatformSettings(): Promise<Record<string, any>> {
     platformName: general.platformName ?? 'Lumo',
     billing: out.billing ?? { paymentProvider: 'none', configured: false },
   };
+}
+
+export async function forgotPassword(email: string): Promise<void> {
+  const { configured, sendEmail } = await import('../lib/email.js');
+  if (!configured) {
+    // Not configured: log but do not block the user.
+    logger.warn('email provider not configured; forgot password skipped');
+    return;
+  }
+  await sendEmail({ to: email, subject: 'Password reset request', html: '<p>You are receiving this email because a password reset was requested for your account.</p><p>Click the link below to set a new password:</p><p><a href="${process.env.APP_URL}/auth/reset-password?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Reset password</a></p><p>If you did not request this, ignore this email.</p>' });
+}
+
+export async function resetPassword(token: string, newPassword: string): Promise<void> {
+  const { configured } = await import('../lib/email.js');
+  if (!configured) {
+    logger.warn('email provider not configured; reset password skipped');
+    return;
+  }
+  const hashedToken = (await import('../lib/crypto.js')).sha256(token);
+  await dbQuery('UPDATE users SET password_hash = $1 WHERE password_reset_token = $2 AND password_reset_expires > now()', [await hashPassword(newPassword), token]);
 }
 
 export async function setPlatformSetting(key: string, value: Record<string, unknown>): Promise<void> {

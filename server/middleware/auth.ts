@@ -10,6 +10,7 @@ import { resolveMembership } from '../services/organizations.js';
 import type { AuthContext, OrgRole } from '../types.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const AUTH_EXEMPT_PATHS = ['/api/auth/login', '/api/auth/register', '/api/auth/me'];
 
 function orgIdFromRequest(req: any): string | null {
   const header = req.headers['x-org-id'];
@@ -42,7 +43,10 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
     }
   }
 
-  if (auth.user && !SAFE_METHODS.has(req.method)) {
+  // Skip CSRF validation for auth routes (login/register) since they need to work
+  // regardless of prior session state. CSRF protection applies to all other routes.
+  const isAuthRoute = AUTH_EXEMPT_PATHS.some((path) => req.path.startsWith(path));
+  if (auth.user && !SAFE_METHODS.has(req.method) && !isAuthRoute) {
     const headerToken = req.headers['x-csrf-token'];
     if (typeof headerToken !== 'string' || !auth.csrfToken || !timingSafeEqualString(headerToken, auth.csrfToken)) {
       throw new ApiError(403, 'Invalid or missing CSRF token', 'csrf_failed');

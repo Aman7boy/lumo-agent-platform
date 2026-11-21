@@ -78,6 +78,52 @@ export function createApp() {
     }),
   );
 
+  app.get(
+    '/api/health/live',
+    asyncHandler(async (_req, res) => {
+      res.status(200).json({ status: 'ok', uptimeSeconds: Math.round(process.uptime()), env: config.env, time: new Date().toISOString() });
+    }),
+  );
+
+  app.get(
+    '/api/health/ready',
+    asyncHandler(async (_req, res) => {
+      let database = 'ok';
+      try {
+        await dbOne('SELECT 1');
+      } catch {
+        database = 'error';
+      }
+      res.status(database === 'ok' ? 200 : 503).json({
+        status: database === 'ok' ? 'ok' : 'degraded',
+        database,
+        uptimeSeconds: Math.round(process.uptime()),
+        env: config.env,
+        time: new Date().toISOString(),
+      });
+    }),
+  );
+
+  // Also expose at /api/health for frontend API client compatibility
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      let database = 'ok';
+      try {
+        await dbOne('SELECT 1');
+      } catch {
+        database = 'error';
+      }
+      res.status(database === 'ok' ? 200 : 503).json({
+        status: database === 'ok' ? 'ok' : 'degraded',
+        database,
+        uptimeSeconds: Math.round(process.uptime()),
+        env: config.env,
+        time: new Date().toISOString(),
+      });
+    }),
+  );
+
   app.get('/widget.js', widgetScriptHandler);
 
   app.use('/api/auth', authRouter);

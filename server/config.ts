@@ -27,6 +27,7 @@ function envBool(name: string, fallback: boolean): boolean {
 
 const NODE_ENV = process.env.NODE_ENV ?? 'development';
 const isProduction = NODE_ENV === 'production';
+const previewOrigin = process.env.PREVIEW_ORIGIN;
 
 function resolveDataDir(): string {
   const dir = path.resolve(ROOT, process.env.DATA_DIR ?? 'data');
@@ -35,6 +36,24 @@ function resolveDataDir(): string {
 }
 
 const dataDir = resolveDataDir();
+
+/**
+ * Determines the cookie SameSite value based on environment.
+ * - production: use 'Lax' (default, works with HTTPS)
+ * - development/preview: use 'None' with secure flag when previewOrigin is set
+ * - otherwise: 'Lax' for local development
+ */
+function getCookieSameSite(): string {
+  if (isProduction) return 'Lax';
+  if (previewOrigin) return 'None';
+  return 'Lax';
+}
+
+function getCookieSecure(): boolean {
+  if (isProduction) return true;
+  if (previewOrigin) return true;
+  return false;
+}
 
 /**
  * Secrets. In production they must be provided. In development we persist a
@@ -110,6 +129,12 @@ export const config = {
   cookieName: 'nexus_session',
   csrfCookieName: 'nexus_csrf',
   dbRole: process.env.DB_APP_ROLE ?? 'nexus_app',
+  /** Origin of the Freebuff preview environment, e.g. pv-123.style.dev.
+   * When set, cookies are emitted with SameSite=None and Secure so they
+   * are sent in cross-origin preview requests. */
+  previewOrigin: previewOrigin ?? null,
+  getCookieSameSite,
+  getCookieSecure,
 } as const;
 
 fs.mkdirSync(config.uploadDir, { recursive: true });

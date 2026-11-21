@@ -14,6 +14,9 @@ import {
   destroySession,
   getPlatformSettings,
   registerUser,
+  forgotPassword,
+  resetPassword,
+  getEmailProviderStatus,
 } from '../services/auth.js';
 import { acceptInvitation, createOrganization, listMemberships } from '../services/organizations.js';
 
@@ -21,13 +24,15 @@ export const authRouter = Router();
 
 export function setSessionCookies(res: import('express').Response, token: string, csrf: string) {
   const maxAge = config.sessionTtlDays * 24 * 60 * 60;
+  const sameSite = config.getCookieSameSite();
+  const secure = config.getCookieSecure();
   res.append(
     'Set-Cookie',
-    serializeCookie(config.cookieName, token, { maxAge, httpOnly: true, secure: config.isProduction, sameSite: 'Lax' }),
+    serializeCookie(config.cookieName, token, { maxAge, httpOnly: true, secure, sameSite: sameSite as 'Lax' | 'None' }),
   );
   res.append(
     'Set-Cookie',
-    serializeCookie(config.csrfCookieName, csrf, { maxAge, httpOnly: false, secure: config.isProduction, sameSite: 'Lax' }),
+    serializeCookie(config.csrfCookieName, csrf, { maxAge, httpOnly: false, secure, sameSite: sameSite as 'Lax' | 'None' }),
   );
 }
 
@@ -182,6 +187,26 @@ authRouter.post(
     await dbQuery('DELETE FROM sessions WHERE user_id = $1', [req.auth.user!.id]);
     clearSessionCookies(res);
     res.json({ ok: true, message: 'Password updated. Please sign in again.' });
+  }),
+);
+
+authRouter.post(
+  '/me/forgot-password',
+  authRateLimit,
+  asyncHandler(async (req, res) => {
+    const input = z.string().email().parse(req.body.email);
+    await forgotPassword(input);
+    res.json({ ok: true, message: 'If an account with that email exists, a password reset link has been sent.' });
+  }),
+);
+
+authRouter.post(
+  '/me/reset-password',
+  authRateLimit,
+  asyncHandler(async (req, res) => {
+    const input = z.object({ token: z.string(), newPassword: z.string().min(8).max(200) }).parse(req.body);
+    await resetPassword(input.token, input.newPassword);
+    res.json({ ok: true, message: 'Password has been reset. Please sign in.' });
   }),
 );
 

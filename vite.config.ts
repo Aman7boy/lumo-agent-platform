@@ -14,9 +14,9 @@ export default defineConfig({
     // __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS (Vite appends them automatically),
     // so no VM-specific hostname is hardcoded here.
     proxy: {
-      '/api': { target: API_TARGET, changeOrigin: false },
-      '/widget.js': { target: API_TARGET, changeOrigin: false },
-      '/health': { target: API_TARGET, changeOrigin: false },
+      '/api': { target: API_TARGET, changeOrigin: true },
+      '/widget.js': { target: API_TARGET, changeOrigin: true },
+      '/health': { target: API_TARGET, changeOrigin: true },
     },
   },
   build: {
