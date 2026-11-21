@@ -62,7 +62,15 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
     const requestedOrg = orgIdFromRequest(req);
     if (requestedOrg) {
       const membership = await resolveMembership(auth.user.id, requestedOrg);
-      if (!membership) throw ApiError.forbidden('You are not a member of that workspace');
+      if (!membership) {
+        // A stale or revoked workspace id must not lock the account out. The
+        // client recognises this code, drops its stored id and retries once.
+        throw new ApiError(
+          403,
+          'That workspace is no longer available to this account',
+          'unknown_org',
+        );
+      }
       auth.orgId = membership.orgId;
       auth.role = membership.role;
       auth.orgStatus = membership.orgStatus;

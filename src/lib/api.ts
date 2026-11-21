@@ -43,28 +43,47 @@ interface RequestOptions {
   formData?: FormData;
 }
 
-export async function api<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { ...(options.headers ?? {}) };
-  const orgId = getStoredOrgId();
-  if (orgId) headers['x-org-id'] = orgId;
-  const method = options.method ?? 'GET';
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) headers['x-csrf-token'] = csrfToken();
-
-  let body: BodyInit | undefined;
-  if (options.formData) {
-    body = options.formData;
-  } else if (options.body !== undefined) {
-    headers['content-type'] = 'application/json';
-    body = JSON.stringify(options.body);
+/** True when the server rejected a workspace id this account no longer has. */
+async function isUnknownOrgResponse(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  try {
+    const body = await response.clone().json();
+    return body?.error?.code === 'unknown_org';
+  } catch {
+    return false;
   }
+}
 
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers,
-    body,
-    credentials: 'same-origin',
-    signal: options.signal,
-  });
+export async function api<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
+  const method = options.method ?? 'GET';
+  const body: BodyInit | undefined = options.formData
+    ? options.formData
+    : options.body !== undefined
+      ? JSON.stringify(options.body)
+      : undefined;
+
+  const send = (orgId: string | null): Promise<Response> => {
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
+    if (orgId) headers['x-org-id'] = orgId;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) headers['x-csrf-token'] = csrfToken();
+    if (options.body !== undefined && !options.formData) headers['content-type'] = 'application/json';
+    return fetch(`/api${path}`, {
+      method,
+      headers,
+      body,
+      credentials: 'same-origin',
+      signal: options.signal,
+    });
+  };
+
+  const requestedOrg = getStoredOrgId();
+  let response = await send(requestedOrg);
+  if (requestedOrg && (await isUnknownOrgResponse(response))) {
+    // The stored workspace was revoked or never belonged to this account: drop
+    // it and retry once so the app falls back to the current workspace.
+    storeOrgId(null);
+    response = await send(null);
+  }
 
   const text = await response.text();
   let data: any = null;
@@ -99,18 +118,25 @@ export async function streamChat(
   handler: SseHandler,
   formData?: FormData,
 ): Promise<void> {
-  const headers: Record<string, string> = { 'x-csrf-token': csrfToken() };
-  const orgId = getStoredOrgId();
-  if (orgId) headers['x-org-id'] = orgId;
-  if (!formData) headers['content-type'] = 'application/json';
+  const send = (orgId: string | null): Promise<Response> => {
+    const headers: Record<string, string> = { 'x-csrf-token': csrfToken() };
+    if (orgId) headers['x-org-id'] = orgId;
+    if (!formData) headers['content-type'] = 'application/json';
+    return fetch(`/api${path}`, {
+      method: 'POST',
+      headers,
+      body: formData ?? JSON.stringify(body),
+      credentials: 'same-origin',
+      signal: handler.signal,
+    });
+  };
 
-  const response = await fetch(`/api${path}`, {
-    method: 'POST',
-    headers,
-    body: formData ?? JSON.stringify(body),
-    credentials: 'same-origin',
-    signal: handler.signal,
-  });
+  const requestedOrg = getStoredOrgId();
+  let response = await send(requestedOrg);
+  if (requestedOrg && (await isUnknownOrgResponse(response))) {
+    storeOrgId(null);
+    response = await send(null);
+  }
 
   if (!response.ok) {
     const text = await response.text();
