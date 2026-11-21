@@ -83,8 +83,20 @@ function run(name, command, args, env = {}) {
   return child;
 }
 
+/**
+ * Forward the address this proxy actually sees so the API can resolve a
+ * client IP. The header is overwritten rather than appended, so a caller
+ * cannot dictate its own rate-limit identity.
+ */
+function forwardingHeaders(req) {
+  return {
+    'x-forwarded-for': req.socket?.remoteAddress ?? '',
+    'x-forwarded-proto': 'https',
+  };
+}
+
 function upstreamHeaders(req) {
-  return { ...req.headers, host: `localhost:${VITE_PORT}` };
+  return { ...req.headers, ...forwardingHeaders(req), host: `localhost:${VITE_PORT}` };
 }
 
 const proxy = http.createServer((req, res) => {

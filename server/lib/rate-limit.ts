@@ -18,12 +18,18 @@ function sweep(now: number) {
   }
 }
 
-export function clientIp(req: { ip?: string; headers: Record<string, unknown> }): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0]!.trim();
-  }
-  return req.ip ?? 'unknown';
+/**
+ * Express's resolved client address (it honours `trust proxy`), never the raw
+ * header. Reading x-forwarded-for directly lets a client pick its own bucket.
+ */
+export function clientIp(req: { ip?: string; socket?: { remoteAddress?: string } }): string {
+  return req.ip ?? req.socket?.remoteAddress ?? 'unknown';
+}
+
+/** Emails are matched case-insensitively so changing casing can't reset a bucket. */
+export function normalizedEmail(req: { body?: unknown }): string {
+  const email = (req.body as { email?: unknown } | undefined)?.email;
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
 }
 
 /**
@@ -57,4 +63,13 @@ export function rateLimit(options: { max?: number; windowMs?: number; key?: (req
   };
 }
 
-export const authRateLimit = rateLimit({ max: config.rateLimit.authMax, windowMs: 60_000 });
+/**
+ * Auth endpoints are limited per client address AND per account, so one
+ * shared preview/proxy address does not put every user in the same bucket and
+ * an attacker cannot dodge the limit by changing the email casing.
+ */
+export const authRateLimit = rateLimit({
+  max: config.rateLimit.authMax,
+  windowMs: 60_000,
+  key: (req) => `${clientIp(req)}:${normalizedEmail(req)}`,
+});
