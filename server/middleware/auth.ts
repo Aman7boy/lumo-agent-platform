@@ -10,7 +10,12 @@ import { resolveMembership } from '../services/organizations.js';
 import type { AuthContext, OrgRole } from '../types.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-const AUTH_EXEMPT_PATHS = ['/api/auth/login', '/api/auth/register', '/api/auth/me'];
+/**
+ * Exact paths that must work without a CSRF token even when a session exists
+ * (signing in again, or signing up a second account). Matched exactly so
+ * authenticated routes such as POST /api/auth/me/password stay protected.
+ */
+const AUTH_EXEMPT_PATHS = new Set(['/api/auth/login', '/api/auth/register']);
 
 function orgIdFromRequest(req: any): string | null {
   const header = req.headers['x-org-id'];
@@ -43,9 +48,9 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
     }
   }
 
-  // Skip CSRF validation for auth routes (login/register) since they need to work
-  // regardless of prior session state. CSRF protection applies to all other routes.
-  const isAuthRoute = AUTH_EXEMPT_PATHS.some((path) => req.path.startsWith(path));
+  // Skip CSRF validation only for the exact login/register paths, which must work
+  // regardless of prior session state. Every other route stays protected.
+  const isAuthRoute = AUTH_EXEMPT_PATHS.has(req.path);
   if (auth.user && !SAFE_METHODS.has(req.method) && !isAuthRoute) {
     const headerToken = req.headers['x-csrf-token'];
     if (typeof headerToken !== 'string' || !auth.csrfToken || !timingSafeEqualString(headerToken, auth.csrfToken)) {
