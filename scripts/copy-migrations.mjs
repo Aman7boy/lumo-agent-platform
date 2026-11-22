@@ -1,0 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = process.cwd();
+const src = path.join(root, 'server', 'db', 'migrations');
+const dest = path.join(root, 'dist', 'server', 'db', 'migrations');
+
+if (!fs.existsSync(src)) {
+  console.error('migrations source missing:', src);
+  process.exit(1);
+}
+fs.mkdirSync(path.dirname(dest), { recursive: true });
+fs.cpSync(src, dest, { recursive: true });
+console.log('copied migrations ->', dest);

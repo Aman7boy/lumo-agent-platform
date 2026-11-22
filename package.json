@@ -4,11 +4,14 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Lumo — multi-tenant AI agent platform",
+  "engines": {
+    "node": ">=20.12.0"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:server": "tsx watch server/index.ts",
     "dev:client": "vite",
-    "build": "vite build && tsc -p tsconfig.json",
+    "build": "vite build && tsc -p tsconfig.json && node scripts/copy-migrations.mjs",
     "start": "NODE_ENV=production node dist/server/index.js",
     "migrate": "tsx server/db/migrate.ts",
     "seed": "tsx scripts/seed.ts",

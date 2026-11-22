@@ -4,7 +4,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { closeDb, dbExec, dbQuery, initDb, withTransaction } from './index.js';
 import { logger } from '../lib/logger.js';
 
-const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'migrations');
+function resolveMigrationsDir(): string {
+  const candidates = [
+    path.join(path.dirname(fileURLToPath(import.meta.url)), 'migrations'),
+    path.resolve(process.cwd(), 'server', 'db', 'migrations'),
+    path.resolve(process.cwd(), 'dist', 'server', 'db', 'migrations'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) return candidate;
+    } catch {
+      /* ignore */
+    }
+  }
+  return candidates[0];
+}
+
+const MIGRATIONS_DIR = resolveMigrationsDir();
 
 export async function runMigrations(): Promise<void> {
   await initDb();
