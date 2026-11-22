@@ -4,6 +4,7 @@ import { recordAudit } from '../lib/audit.js';
 import { storage } from '../lib/storage.js';
 import { jobStats, registeredJobTypes } from './jobs.js';
 import { getPlatformSettings, setPlatformSetting } from './auth.js';
+import { brandName } from '../../shared/brand.js';
 
 export async function platformStats() {
   return withPlatform(async (q) => {
@@ -242,7 +243,15 @@ export async function systemHealth() {
 export async function updatePlatformSettings(adminUserId: string, input: { general?: Record<string, any>; billing?: Record<string, any> }) {
   if (input.general) {
     const current = await getPlatformSettings();
-    await setPlatformSetting('general', { ...current, ...input.general });
+    // Written field by field so a platform settings save can only ever touch the
+    // platform's own identity. Customer workspace/company names are stored on the
+    // organization and never reach this row.
+    await setPlatformSetting('general', {
+      signupEnabled: input.general.signupEnabled ?? current.signupEnabled,
+      defaultPlan: input.general.defaultPlan ?? current.defaultPlan,
+      supportEmail: input.general.supportEmail === undefined ? current.supportEmail : input.general.supportEmail,
+      platformName: brandName(input.general.platformName ?? current.platformName),
+    });
   }
   if (input.billing) {
     await setPlatformSetting('billing', {

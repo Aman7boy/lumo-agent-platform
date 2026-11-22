@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { api, timeAgo } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { BRAND, useBrandName } from '../lib/brand';
 import { Avatar, Badge, Button, cn } from './ui';
 
 interface NavItem {
@@ -76,15 +77,16 @@ const WORKSPACE_NAV: { title: string; items: NavItem[] }[] = [
 ];
 
 export function Logo({ compact }: { compact?: boolean }) {
+  const brandName = useBrandName();
   return (
     <Link to="/app" className="flex items-center gap-2.5">
       <span className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-primary/40 bg-primary/10">
         <span className="absolute inset-0 rounded-lg bg-primary/10 blur-md" />
-        <span className="relative text-[18px] font-semibold leading-none text-primary">~</span>
+        <span className="relative text-[18px] font-semibold leading-none text-primary">{BRAND.mark}</span>
       </span>
       {!compact ? (
         <span className="text-[15px] font-semibold tracking-tight text-fg">
-          Lumo<span className="text-primary">.</span>
+          {brandName}<span className="text-primary">.</span>
         </span>
       ) : null}
     </Link>

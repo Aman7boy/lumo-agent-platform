@@ -5,9 +5,10 @@ import { closeDb, initDb } from './db/index.js';
 import { runMigrations } from './db/migrate.js';
 import { startWorker, stopWorker } from './services/jobs.js';
 import { logger } from './lib/logger.js';
+import { BRAND } from '../shared/brand.js';
 
 async function main() {
-  logger.info('starting lumo api', { env: config.env, port: config.port });
+  logger.info(`starting ${BRAND.name.toLowerCase()} api`, { env: config.env, port: config.port });
   await initDb();
   await runMigrations();
   startWorker();

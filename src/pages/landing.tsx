@@ -23,6 +23,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { api, formatNumber, formatMoney } from '../lib/api';
+import { brandName } from '../lib/brand';
 import { Badge, Button, cn } from '../components/ui';
 import { Logo } from '../components/layout';
 
@@ -183,7 +184,7 @@ function HeroMock() {
             {channel}
           </span>
         ))}
-        <span className="ml-auto font-mono text-[10px] text-muted">UI preview</span>
+        <span className="ml-auto font-mono text-[10px] text-muted">Sample agent · UI preview</span>
       </div>
     </div>
   );
@@ -245,6 +246,7 @@ export default function LandingPage() {
   const [mobileNav, setMobileNav] = useState(false);
 
   const plans = (pricing?.plans ?? []).filter((plan) => plan.id !== 'enterprise');
+  const productName = brandName(platform?.name);
 
   return (
     <div className="min-h-dvh bg-ink">
@@ -372,7 +374,7 @@ export default function LandingPage() {
               Everything an agent needs, in one workspace
             </h2>
             <p className="mt-3 text-[14px] leading-relaxed text-muted">
-              Agents are more than a prompt. Lumo gives each one a provider, a voice, tools that actually run, knowledge it can search, memory it can keep, and channels it can live on.
+              Agents are more than a prompt. {productName} gives each one a provider, a voice, tools that actually run, knowledge it can search, memory it can keep, and channels it can live on.
             </p>
           </div>
           <div className="mt-10 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -401,7 +403,7 @@ export default function LandingPage() {
               Your models. Your keys. Your infrastructure.
             </h2>
             <p className="mt-3 text-[14px] leading-relaxed text-muted">
-              Lumo is not tied to a single AI vendor. Register any provider, test the connection, discover its models, then
+              {productName} is not tied to a single AI vendor. Register any provider, test the connection, discover its models, then
               assign a different model to each agent. Custom OpenAI-compatible endpoints work the same way as the built-ins.
             </p>
             <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -616,7 +618,7 @@ export default function LandingPage() {
           <div>
             <Logo />
             <p className="mt-3 max-w-xs text-[12px] leading-relaxed text-muted">
-              {platform?.name ?? 'Lumo'} is a multi-tenant platform for building, connecting and deploying AI agents.
+              {productName} is a multi-tenant platform for building, connecting and deploying AI agents.
             </p>
           </div>
           {[
@@ -639,7 +641,7 @@ export default function LandingPage() {
           ))}
         </div>
         <div className="mx-auto mt-8 flex max-w-6xl flex-wrap items-center justify-between gap-2 border-t border-line px-5 pt-5 text-[11px] text-muted">
-          <span>© {new Date().getFullYear()} {platform?.name ?? 'Lumo'}. All rights reserved.</span>
+          <span>© {new Date().getFullYear()} {productName}. All rights reserved.</span>
           <span className="font-mono">Build · Connect · Deploy</span>
         </div>
       </footer>

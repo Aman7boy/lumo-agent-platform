@@ -85,6 +85,6 @@ VALUES
 ON CONFLICT DO NOTHING;
 
 INSERT INTO platform_settings (key, value) VALUES
-  ('general', $cfg${"signupEnabled":true,"defaultPlan":"free","supportEmail":"support@nexus.local","platformName":"Lumo"}$cfg$::jsonb),
+  ('general', $cfg${"signupEnabled":true,"defaultPlan":"free","supportEmail":"support@lumo.app","platformName":"Lumo"}$cfg$::jsonb),
   ('billing', $cfg${"paymentProvider":"none","currency":"usd","configured":false}$cfg$::jsonb)
 ON CONFLICT (key) DO NOTHING;

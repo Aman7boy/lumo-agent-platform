@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, storeOrgId } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useBrandName } from '../lib/brand';
 import { Button, Field, Input, cn } from '../components/ui';
 import { Logo } from '../components/layout';
 
@@ -99,6 +100,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const { refresh, me } = useAuth();
+  const brandName = useBrandName();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -131,11 +133,11 @@ export function LoginPage() {
 
   return (
     <AuthShell
-      title="Sign in to Lumo"
+      title={`Sign in to ${brandName}`}
       subtitle="Continue to your agents, conversations and workspace settings."
       footer={
         <>
-          New to Lumo?{' '}
+          New to {brandName}?{' '}
           <Link to="/register" className="font-medium text-primary hover:underline">
             Create a workspace
           </Link>

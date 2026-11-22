@@ -233,7 +233,7 @@ adminRouter.patch(
             signupEnabled: z.boolean().optional(),
             defaultPlan: z.string().optional(),
             supportEmail: z.string().email().nullable().optional(),
-            platformName: z.string().max(80).optional(),
+            platformName: z.string().trim().min(2).max(80).optional(),
           })
           .optional(),
         billing: z

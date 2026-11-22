@@ -9,6 +9,7 @@
  * Run with: npx tsx tests/api.test.ts
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { brandName, documentTitle } from '../shared/brand.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -258,6 +259,15 @@ async function main() {
   const health = await api('GET', '/health');
   check('health endpoint reports ok', health.status === 200 && health.data.status === 'ok', health.data);
 
+  section('Brand resolver (no setting / blank / too short)');
+  check('missing setting resolves to Lumo', brandName(undefined) === 'Lumo');
+  check('null setting resolves to Lumo', brandName(null) === 'Lumo');
+  check('empty setting resolves to Lumo', brandName('') === 'Lumo');
+  check('whitespace setting resolves to Lumo', brandName('   ') === 'Lumo');
+  check('too-short setting resolves to Lumo', brandName('x') === 'Lumo');
+  check('a valid override is preserved', brandName('Acme Platform') === 'Acme Platform');
+  check('document title is anchored to the brand', documentTitle('landing').includes('Lumo'));
+
   section('Registration and workspaces');
   const alice = await register('alice@acme.test', 'Alice Owner', 'Acme Robotics');
   check('user registers with a workspace', Boolean(alice.userId && alice.orgId));
@@ -271,6 +281,40 @@ async function main() {
     body: JSON.stringify({ name: 'Should fail' }),
   });
   check('mutations without CSRF token are rejected', noCsrf.status === 403);
+
+  section('Brand identity (platform brand survives customer actions)');
+  const platformBefore = await api('GET', '/api/public/platform');
+  check('public platform reports the official brand', platformBefore.status === 200 && platformBefore.data?.name === 'Lumo', platformBefore.data);
+  const meBefore = await api('GET', '/api/auth/me', undefined, { session: alice });
+  check('auth/me reports the official brand', meBefore.status === 200 && meBefore.data?.platform?.name === 'Lumo', meBefore.data?.platform);
+
+  const renamed = await api('PATCH', '/api/orgs/current', { name: 'Totally Different Customer Brand' }, { session: alice });
+  check('workspace can be renamed by its owner', renamed.status === 200, renamed.data);
+  const platformAfterRename = await api('GET', '/api/public/platform');
+  const meAfterRename = await api('GET', '/api/auth/me', undefined, { session: alice });
+  check('public platform stays Lumo after workspace rename', platformAfterRename.data?.name === 'Lumo', platformAfterRename.data);
+  check('auth/me stays Lumo after workspace rename', meAfterRename.data?.platform?.name === 'Lumo', meAfterRename.data?.platform);
+
+  const blankAttempt = await api('PATCH', '/api/admin/settings', { general: { platformName: '   ' } }, { session: alice });
+  check('blank platform name is rejected by validation', blankAttempt.status === 400, blankAttempt.data);
+  const platformAfterBlank = await api('GET', '/api/public/platform');
+  const meAfterBlank = await api('GET', '/api/auth/me', undefined, { session: alice });
+  check('public platform stays Lumo when name is blank', platformAfterBlank.data?.name === 'Lumo', platformAfterBlank.data);
+  check('auth/me stays Lumo when name is blank', meAfterBlank.data?.platform?.name === 'Lumo', meAfterBlank.data?.platform);
+
+  const override = await api('PATCH', '/api/admin/settings', { general: { platformName: 'Acme Platform' } }, { session: alice });
+  check('platform admin can set a platform name override', override.status === 200 && override.data?.settings?.platformName === 'Acme Platform', override.data);
+  const platformOverridden = await api('GET', '/api/public/platform');
+  check('public platform reflects an authorized override', platformOverridden.data?.name === 'Acme Platform', platformOverridden.data);
+  const restored = await api('PATCH', '/api/admin/settings', { general: { platformName: 'Lumo' } }, { session: alice });
+  check('platform name can be restored to Lumo', restored.status === 200, restored.data);
+  const platformRestored = await api('GET', '/api/public/platform');
+  const meRestored = await api('GET', '/api/auth/me', undefined, { session: alice });
+  check('public platform is Lumo after restore', platformRestored.data?.name === 'Lumo', platformRestored.data);
+  check('auth/me is Lumo after restore', meRestored.data?.platform?.name === 'Lumo', meRestored.data?.platform);
+
+  // restore the workspace name so later assertions (if any) see the original
+  await api('PATCH', '/api/orgs/current', { name: 'Acme Robotics' }, { session: alice });
 
   section('AI provider (custom OpenAI-compatible)');
   const provider = await api(

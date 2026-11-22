@@ -1,4 +1,5 @@
 import { Resend } from 'resend';
+import { BRAND } from '../../shared/brand.js';
 
 let resend: Resend | null = null;
 let configured = false;
@@ -37,7 +38,7 @@ export async function sendEmail({
 
   try {
     const result = await resend!.emails.send({
-      from: 'no-reply@lumo.app',
+      from: `no-reply@${BRAND.domain}`,
       to,
       subject,
       html,

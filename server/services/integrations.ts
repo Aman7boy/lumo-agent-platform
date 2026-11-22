@@ -3,6 +3,7 @@ import { decryptJson, encryptJson } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
 import { requestJson } from '../lib/http.js';
 import { recordAudit } from '../lib/audit.js';
+import { BRAND } from '../../shared/brand.js';
 
 export interface ConnectorOperation {
   key: string;
@@ -81,7 +82,7 @@ const slackConnector: Connector = {
     const url = requireField(creds, 'webhook_url');
     const response = await requestJson(url, {
       method: 'POST',
-      body: { text: 'Lumo connection test — this channel is now linked.' },
+      body: { text: `${BRAND.name} connection test — this channel is now linked.` },
       timeoutMs: 15000,
     });
     await ensureOk(response, 'Slack webhook');
@@ -102,7 +103,7 @@ const discordConnector: Connector = {
     const url = requireField(creds, 'webhook_url');
     const response = await requestJson(url, {
       method: 'POST',
-      body: { content: 'Lumo connection test — this channel is now linked.' },
+      body: { content: `${BRAND.name} connection test — this channel is now linked.` },
       timeoutMs: 15000,
     });
     if (!response.ok) throw ApiError.upstream(`Discord webhook returned ${response.status}`);

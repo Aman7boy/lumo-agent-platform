@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api, formatDateTime, formatNumber, timeAgo } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { BRAND } from '../lib/brand';
 import { AdminTabs } from '../components/layout';
 import {
   Badge,
@@ -880,7 +881,7 @@ function AdminSettings() {
 
   return (
     <Card>
-      <CardHeader title="Platform settings" description="Signups, branding and billing configuration for the whole platform." />
+      <CardHeader title="Platform settings" description="Signups, platform branding and billing configuration for the whole platform. Workspace names are customer data and are managed separately." />
       <CardBody>
         <form
           className="space-y-4"
@@ -910,8 +911,11 @@ function AdminSettings() {
           }}
         >
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Platform name">
-              <Input name="platformName" defaultValue={value.platformName ?? 'Lumo'} />
+            <Field
+              label="Platform name"
+              description="The official product identity, used for every customer. Only platform administrators can change it, and workspace names never affect it."
+            >
+              <Input name="platformName" minLength={2} maxLength={80} defaultValue={value.platformName ?? BRAND.name} />
             </Field>
             <Field label="Support email">
               <Input name="supportEmail" type="email" defaultValue={value.supportEmail ?? ''} />

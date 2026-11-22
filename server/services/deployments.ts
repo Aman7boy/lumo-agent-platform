@@ -5,6 +5,7 @@ import { ApiError } from '../lib/errors.js';
 import { requestJson } from '../lib/http.js';
 import { recordAudit } from '../lib/audit.js';
 import { logger } from '../lib/logger.js';
+import { BRAND } from '../../shared/brand.js';
 import { runAgentTurn } from './chat.js';
 import { resolveExternalConversation } from './conversations.js';
 
@@ -306,7 +307,7 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
 
   const approval = events.find((event) => event.type === 'approval_required');
   const body = approval
-    ? 'This request needs approval in the Lumo dashboard before it can run. A workspace member has been notified.'
+    ? `This request needs approval in the ${BRAND.name} dashboard before it can run. A workspace member has been notified.`
     : reply.trim() || 'I could not produce a reply.';
 
   const token = decryptSecret(deployment.secret_enc);

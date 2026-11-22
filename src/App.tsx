@@ -1,5 +1,7 @@
+import { useEffect } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, RequireAuth, useAuth } from './lib/auth';
+import { documentTitle, useBrandName } from './lib/brand';
 import { DashboardLayout } from './components/layout';
 import { FullPageLoader } from './components/ui';
 import LandingPage from './pages/landing';
@@ -19,6 +21,15 @@ import BillingPage from './pages/billing';
 import SettingsPage from './pages/settings';
 import AdminPage from './pages/admin';
 import PublicChatPage from './pages/public-chat';
+
+function DocumentTitle() {
+  const brandName = useBrandName();
+  const location = useLocation();
+  useEffect(() => {
+    document.title = documentTitle(location.pathname, brandName);
+  }, [location.pathname, brandName]);
+  return null;
+}
 
 function WorkspaceGate({ children }: { children: React.ReactNode }) {
   const { me, loading } = useAuth();
@@ -49,6 +60,7 @@ function NotFound() {
 export default function App() {
   return (
     <AuthProvider>
+      <DocumentTitle />
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
@@ -65,7 +77,7 @@ export default function App() {
         <Route path="/chat/:key" element={<PublicChatPage />} />
         <Route path="/embed/:key" element={<PublicChatPage embed />} />
         <Route
-          path="/app"
+          path="/app/*"
           element={
             <RequireAuth>
               <WorkspaceGate>

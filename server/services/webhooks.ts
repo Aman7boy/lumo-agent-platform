@@ -5,6 +5,7 @@ import { logger } from '../lib/logger.js';
 import { decryptSecret, encryptSecret, randomToken } from '../lib/crypto.js';
 import { assertSafeUrl, safeFetch } from '../lib/ssrf.js';
 import { enqueue, registerHandler } from './jobs.js';
+import { BRAND } from '../../shared/brand.js';
 
 /**
  * Event catalogue. Every event is emitted by the platform itself after the
@@ -262,7 +263,7 @@ export async function deliverDelivery(deliveryId: string): Promise<DeliveryOutco
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'user-agent': 'Lumo-Webhooks/1.0',
+        'user-agent': `${BRAND.name}-Webhooks/1.0`,
         'x-lumo-event': String(delivery.event_type),
         'x-lumo-delivery': String(delivery.id),
         'x-lumo-attempt': String(attempts),
@@ -343,7 +344,7 @@ export async function testEndpoint(orgId: string, endpointId: string) {
           type: 'webhook.test',
           apiVersion: '2026-11-21',
           createdAt: new Date().toISOString(),
-          data: { message: 'This is a test delivery from Lumo.', endpoint: endpoint.name },
+          data: { message: `This is a test delivery from ${BRAND.name}.`, endpoint: endpoint.name },
         }),
       ],
     );

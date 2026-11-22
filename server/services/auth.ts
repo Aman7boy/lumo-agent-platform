@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { ApiError } from '../lib/errors.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
+import { brandName } from '../../shared/brand.js';
 
 export interface UserRow {
   id: string;
@@ -128,7 +129,12 @@ export async function sendVerificationEmail(to: string, name: string | undefined
     // Not configured: do not block signup; the UI will show 'not configured' state.
     return;
   }
-  await sendEmail({ to, subject: 'Verify your email', html: `<p>Hello ${name ?? ''},</p><p>Please click the button below to verify your email address.</p><p><a href="${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Verify email</a></p><p>Or copy this link: ${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER</p>` });
+  const platformName = brandName((await getPlatformSettings()).platformName as string);
+  await sendEmail({
+    to,
+    subject: `Verify your email · ${platformName}`,
+    html: `<p>Hello ${name ?? ''},</p><p>Please click the button below to verify your email address.</p><p><a href="${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Verify email</a></p><p>Or copy this link: ${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER</p><p>— The ${platformName} team</p>`,
+  });
 }
 
 export async function getEmailProviderStatus() {
@@ -145,7 +151,8 @@ export async function getPlatformSettings(): Promise<Record<string, any>> {
     signupEnabled: general.signupEnabled !== false,
     defaultPlan: general.defaultPlan ?? 'free',
     supportEmail: general.supportEmail ?? null,
-    platformName: general.platformName ?? 'Lumo',
+    // Platform identity only. Never sourced from a workspace, company or agent name.
+    platformName: brandName(general.platformName),
     billing: out.billing ?? { paymentProvider: 'none', configured: false },
   };
 }
@@ -157,7 +164,12 @@ export async function forgotPassword(email: string): Promise<void> {
     logger.warn('email provider not configured; forgot password skipped');
     return;
   }
-  await sendEmail({ to: email, subject: 'Password reset request', html: '<p>You are receiving this email because a password reset was requested for your account.</p><p>Click the link below to set a new password:</p><p><a href="${process.env.APP_URL}/auth/reset-password?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Reset password</a></p><p>If you did not request this, ignore this email.</p>' });
+  const platformName = brandName((await getPlatformSettings()).platformName as string);
+  await sendEmail({
+    to: email,
+    subject: `Password reset request · ${platformName}`,
+    html: `<p>You are receiving this email because a password reset was requested for your ${platformName} account.</p><p>Click the link below to set a new password:</p><p><a href="${process.env.APP_URL}/auth/reset-password?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Reset password</a></p><p>If you did not request this, ignore this email.</p><p>— The ${platformName} team</p>`,
+  });
 }
 
 export async function resetPassword(token: string, newPassword: string): Promise<void> {
