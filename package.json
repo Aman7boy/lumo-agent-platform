@@ -16,6 +16,7 @@
     "migrate": "tsx server/db/migrate.ts",
     "seed": "tsx scripts/seed.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "package:hostinger": "node scripts/package-hostinger.mjs",
     "test:api": "tsx tests/api.test.ts"
   },
   "dependencies": {
