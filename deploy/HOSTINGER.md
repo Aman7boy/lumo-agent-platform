@@ -119,6 +119,41 @@ affect the certificate of `creovatehq.com`.
 
 ---
 
+## 5b. Managed Postgres (required for this deployment)
+
+The approval decision is managed Postgres via `DATABASE_URL`, so PGlite is not
+used and the single-process constraint disappears.
+
+Neon is the selected provider because it supports `pgvector` and `citext` on
+every plan and its project owner role is a member of `neon_superuser`, which
+allows the `CREATE ROLE nexus_app` statement in migration 007. Supabase Pro is
+a compatible alternative.
+
+1. Create a Neon project (region closest to the Hostinger data centre; EU is
+   usually best for `creovatehq.com`).
+2. In **Connect**, copy the **pooled** connection string, e.g.
+   `postgresql://user:pass@ep-xxx-pooler.eu-central-1.aws.neon.tech/neondb?sslmode=require`.
+3. Put it in the server's `DATABASE_URL` (hPanel env UI or `.env`, chmod 600).
+   Do **not** paste it into chat or commit it.
+4. Before the first app start, run migrations once over SSH using the
+   **direct** (non-pooler) URL, so DDL and `CREATE ROLE` definitely run outside
+   PgBouncer transaction pooling and concurrent processes cannot race:
+   ```bash
+   cd ~/domains/agents.creovatehq.com/app
+   DATABASE_URL='<direct-url-without--pooler>' node dist/server/db/migrate.js
+   ```
+   Expect nine `migration applied` lines. Re-running is a no-op. Keep the
+   **pooled** URL as the app's `DATABASE_URL`.
+5. Confirm the role and extensions in the Neon SQL editor:
+   ```sql
+   SELECT rolname FROM pg_roles WHERE rolname = 'nexus_app';
+   SELECT extname FROM pg_extension WHERE extname IN ('vector','citext');
+   ```
+
+Cost: Neon Launch is usage-based, roughly **$15–22/month** for a small
+always-on database (0.25 CU + 1–5 GB storage). This is an external paid service
+and is only created with your approval.
+
 ## 6. Background processing on shared hosting
 
 - Telegram replies are computed **inside the webhook request**
@@ -132,10 +167,9 @@ affect the certificate of `creovatehq.com`.
   ```
   This wakes the app so the worker resumes. Jobs are persisted in the database,
   so nothing is lost, but cadence is best-effort.
-- **PGlite requires exactly one app process.** If hPanel/Passenger can start
-  multiple workers, set it to one. Otherwise set `DATABASE_URL` to a managed
-  Postgres (the app switches to the `pg` driver automatically) and keep PGlite
-  off. A managed Postgres is an external paid service and needs approval.
+- With managed Postgres, more than one Passenger process is safe for the
+execution engine (each process has its own pool); keep the cron in place so at
+least one process is warm.
 
 ---
 
