@@ -156,8 +156,11 @@ proxy.on('error', (error) => {
   shutdown();
 });
 
-run('api', 'npx', ['tsx', 'watch', '--clear-screen=false', 'server/index.ts']);
-run('web', 'npx', ['vite', '--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], {
+const binDir = path.join(process.cwd(), 'node_modules', '.bin');
+const tsxBin = path.join(binDir, 'tsx');
+const viteBin = path.join(binDir, 'vite');
+run('api', tsxBin, ['watch', '--clear-screen=false', 'server/index.ts']);
+run('web', viteBin, ['--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], {
   VITE_INTERNAL_PORT: String(VITE_PORT),
 });
 
