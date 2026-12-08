@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { dbOne, withTenant } from '../db/index.js';
+import { dbOne, dbQuery, withTenant } from '../db/index.js';
 import { decryptSecret, encryptSecret, randomToken } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
 import { requestJson } from '../lib/http.js';
@@ -283,17 +283,276 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
   if (deployment.status !== 'active') return { ignored: true };
   if (!deployment.secret_enc) throw ApiError.badRequest('Telegram bot token missing');
 
-  const message = update?.message ?? update?.edited_message;
-  const text: string | undefined = message?.text;
-  const chatId = message?.chat?.id;
-  if (!text || !chatId) return { ignored: true };
+  // Suspension stops Telegram processing for the whole workspace.
+  const org = await dbOne<{ status: string; deletion_status: string }>(
+    'SELECT status, deletion_status FROM organizations WHERE id = $1',
+    [deployment.org_id],
+  );
+  if (!org || org.status !== 'active' || org.deletion_status !== 'none') {
+    return { ignored: true, reason: 'workspace_unavailable' };
+  }
 
+  // --- Telegram interactive menu handling ---
+  // Route callback queries and /start command to the menu system before
+  // running the agent. This keeps the existing agent flow for all other messages.
+  const botToken = decryptSecret(deployment.secret_enc);
+  const telegramMenu = await import('./telegram-menu.js').catch(() => null);
+
+  // Handle callback_query (inline button press).
+  if (update?.callback_query && telegramMenu) {
+    const cq = update.callback_query;
+    const cqChatId = String(cq?.message?.chat?.id ?? '');
+    const cqData = String(cq?.data ?? '');
+    const cqId = String(cq?.id ?? '');
+    if (cqChatId && cqData) {
+      const ctx = {
+        deploymentId,
+        orgId: deployment.org_id,
+        agentId: deployment.agent_id,
+        botToken,
+        chatId: cqChatId,
+        userId: null,
+      };
+      await telegramMenu.handleCallbackQuery(ctx, cqId, cqData);
+      return { ok: true, handled: 'callback_query' };
+    }
+  }
+
+  const message = update?.message ?? update?.edited_message;
+  const incomingText: string | undefined = message?.text;
+
+  // Handle /start command - show main menu.
+  if (incomingText === '/start' && telegramMenu) {
+    const chatId = String(message?.chat?.id ?? '');
+    if (chatId) {
+      const ctx = {
+        deploymentId,
+        orgId: deployment.org_id,
+        agentId: deployment.agent_id,
+        botToken,
+        chatId,
+        userId: null,
+      };
+      await telegramMenu.handleStart(ctx);
+      // Claim update_id for dedup.
+      if (typeof update?.update_id === 'number') {
+        await dbQuery(
+          `INSERT INTO telegram_update_receipts (org_id, deployment_id, update_id) VALUES ($1, $2, $3)
+           ON CONFLICT (deployment_id, update_id) DO NOTHING`,
+          [deployment.org_id, deploymentId, update.update_id],
+        );
+      }
+      return { ok: true, handled: 'start_menu' };
+    }
+  }
+
+  // Handle /help command.
+  if (incomingText === '/help' && telegramMenu) {
+    const chatId = String(message?.chat?.id ?? '');
+    if (chatId) {
+      const ctx = {
+        deploymentId,
+        orgId: deployment.org_id,
+        agentId: deployment.agent_id,
+        botToken,
+        chatId,
+        userId: null,
+      };
+      await telegramMenu.handleMenuCallback(ctx, 'help');
+      if (typeof update?.update_id === 'number') {
+        await dbQuery(
+          `INSERT INTO telegram_update_receipts (org_id, deployment_id, update_id) VALUES ($1, $2, $3)
+           ON CONFLICT (deployment_id, update_id) DO NOTHING`,
+          [deployment.org_id, deploymentId, update.update_id],
+        );
+      }
+      return { ok: true, handled: 'help_menu' };
+    }
+  }
+
+  // Handle voice messages - STT transcription before agent turn
+  if ((message?.voice || message?.audio) && telegramMenu) {
+    const chatId = String(message?.chat?.id ?? '');
+    const fileId = message?.voice?.file_id ?? message?.audio?.file_id;
+    const duration = message?.voice?.duration ?? message?.audio?.duration;
+    if (chatId && fileId) {
+      const ctx = {
+        deploymentId,
+        orgId: deployment.org_id,
+        agentId: deployment.agent_id,
+        botToken,
+        chatId,
+        userId: null,
+      };
+      await telegramMenu.processVoiceMessage(ctx, fileId, duration);
+      // Claim update_id for dedup.
+      if (typeof update?.update_id === 'number') {
+        await dbQuery(
+          `INSERT INTO telegram_update_receipts (org_id, deployment_id, update_id) VALUES ($1, $2, $3)
+           ON CONFLICT (deployment_id, update_id) DO NOTHING`,
+          [deployment.org_id, deploymentId, update.update_id],
+        );
+      }
+      return { ok: true, handled: 'voice_stt' };
+    }
+  }
+
+  // Telegram retries redeliver the same update. Claiming the update_id first
+  // makes a duplicate retry a no-op instead of a second agent turn.
+  const updateId = update?.update_id;
+  if (typeof updateId === 'number') {
+    const claim = await dbQuery(
+      `INSERT INTO telegram_update_receipts (org_id, deployment_id, update_id) VALUES ($1, $2, $3)
+       ON CONFLICT (deployment_id, update_id) DO NOTHING`,
+      [deployment.org_id, deploymentId, updateId],
+    );
+    if (!claim.rowCount) return { ignored: true, reason: 'duplicate_update' };
+  }
+
+  // Identify the message (for regular text) or the top-level message in media messages.
+  // (already extracted above for menu routing)
+  // Media group / album support: use the first message in the group.
+  const mediaGroupId = update?.message?.media_group_id ?? update?.edited_message?.media_group_id;
+  if (mediaGroupId && message && message.message_id !== mediaGroupId) {
+    // This is not the first message in the group; skip processing to avoid duplicates.
+    // The first message will be processed when it arrives.
+    return { ignored: true, reason: 'media_group_not_first' };
+  }
+
+  // --- Extract common fields regardless of message type ---
+  const chatId = message?.chat?.id;
+  const sender = message?.from ?? message?.sender ?? {};
+  const senderId = String(sender?.id ?? '');
+  const senderFirstName = sender?.first_name;
+  const senderLastName = sender?.last_name;
+  const senderUsername = sender?.username;
+  const chatTitle = message?.chat?.title;
+  const date = message?.date;
+
+  // --- Persist message / attachment metadata ---
+  // Determine the primary content type and relevant attachment info.
+  let attachmentInfo = extractTelegramAttachmentInfo(message, mediaGroupId);
+
+  // For text messages without media, still create a minimal attachment record.
+  if (!attachmentInfo && message?.text) {
+    await withTenant({ orgId: deployment.org_id }, async (q) => {
+      await q.query(
+        `INSERT INTO telegram_attachments
+         (org_id, conversation_id, message_id, telegram_file_id, telegram_unique_id, 
+          original_filename, mime_type, file_size_bytes, file_category, storage_object_key, 
+          processing_status, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [
+          deployment.org_id,
+          null,
+          message.message_id,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          'pending',
+          null,
+        ],
+      );
+    });
+  }
+
+  // Resolve or create the conversation based on chat identifier.
   const conversationId = await resolveExternalConversation(
     deployment.org_id,
     deployment.agent_id,
     'telegram',
     String(chatId),
-    message?.chat?.title ?? message?.from?.first_name ?? 'Telegram chat',
+    chatTitle ?? senderFirstName ?? 'Telegram chat',
+  );
+
+  // Persist the message attachment record with full metadata.
+  if (attachmentInfo) {
+    const attachmentId = await withTenant({ orgId: deployment.org_id }, async (q) => {
+      const { rows } = await q.query<{ id: string }>(
+        `INSERT INTO telegram_attachments
+         (org_id, conversation_id, message_id, telegram_file_id, telegram_unique_id, 
+          original_filename, mime_type, file_size_bytes, file_category, storage_object_key, 
+          processing_status, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         RETURNING id`,
+        [
+          deployment.org_id,
+          conversationId,
+          message.message_id,
+          attachmentInfo.telegramFileId,
+          attachmentInfo.telegramUniqueId,
+          attachmentInfo.originalFilename,
+          attachmentInfo.mimeType,
+          attachmentInfo.fileSizeBytes,
+          attachmentInfo.fileCategory,
+          attachmentInfo.storageObjectKey,
+          'pending',
+          null,
+        ],
+      );
+      return rows[0]?.id ?? null;
+    });
+
+    // Documents and images can enter the organization document intelligence
+    // pipeline; the organization must opt in to automatic Telegram processing.
+    const extractable = attachmentInfo.fileCategory === 'document' || attachmentInfo.fileCategory === 'image';
+    if (extractable && attachmentInfo.telegramFileId && attachmentId) {
+      const { queueTelegramAttachment } = await import('./ocr/index.js');
+      await queueTelegramAttachment({
+        orgId: deployment.org_id,
+        deploymentId,
+        fileId: String(attachmentInfo.telegramFileId),
+        filename: attachmentInfo.originalFilename ?? `${attachmentInfo.fileCategory}-${message.message_id}`,
+        mimeType: attachmentInfo.mimeType ?? 'application/octet-stream',
+        attachmentId,
+        messageId: String(message.message_id),
+      }).catch(() => {});
+    }
+  }
+
+  // --- Handle different message types ---
+  // Text message (with optional caption)
+  const text: string | undefined = message?.text;
+  const caption: string | undefined = message?.caption;
+
+  // Photo message
+  const photos = message?.photos;
+  // Document message
+  const document = message?.document;
+  // Video message
+  const video = message?.video;
+  // Video note message
+  const video_note = message?.video_note;
+  // Audio message
+  const audio = message?.audio;
+  // Voice message
+  const voice = message?.voice;
+  // Animation/GIF
+  const animation = message?.animation;
+  // Sticker
+  const sticker = message?.sticker;
+  // Contact
+  const contact = message?.contact;
+  // Location
+  const location = message?.location;
+  // New forward_date for forwarded messages
+  const forwardInfo = message?.forward_info;
+
+  // If there's no text and no supported media type, ignore this update.
+  const hasSupportedContent = !!(
+    text || photos || document || video || video_note || audio || voice || animation || sticker || contact || location
+  );
+  if (!hasSupportedContent) return { ignored: true };
+
+  // --- Run the agent turn with appropriate user message content ---
+  // For non-text messages, we pass a structured description so the agent
+  // knows what type of content was received.
+  const userMessageContent = buildTelegramUserMessage(
+    { text, caption, photos, document, video, video_note, audio, voice, animation, sticker, contact, location },
+    mediaGroupId
   );
 
   const { text: reply, events } = await runAgentTurn({
@@ -302,29 +561,44 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
     conversationId,
     userId: null,
     channel: 'telegram',
-    userMessage: text,
+    userMessage: userMessageContent,
   });
 
   const approval = events.find((event) => event.type === 'approval_required');
-  const body = approval
-    ? `This request needs approval in the ${BRAND.name} dashboard before it can run. A workspace member has been notified.`
-    : reply.trim() || 'I could not produce a reply.';
-
-  const token = decryptSecret(deployment.secret_enc);
-  const send = await requestJson(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    body: { chat_id: chatId, text: body.slice(0, 4000) },
-    timeoutMs: 20000,
-  });
-  if (!send.ok) {
-    const error = send.data?.description ?? `HTTP ${send.status}`;
-    await withTenant({ orgId: deployment.org_id }, async (q) => {
-      await q.query('UPDATE deployments SET last_error = $2 WHERE id = $1', [deploymentId, String(error).slice(0, 500)]);
-    });
-    logger.warn('telegram send failed', { deploymentId, error });
+  // Determine the reply based on what type of content was received.
+  let body: string;
+  if (approval) {
+    body = `This request needs approval in the ${BRAND.name} dashboard before it can run. A workspace member has been notified.`;
+  } else if (text) {
+    body = (reply ?? '').trim() || 'I could not produce a reply.';
   } else {
-    await touchDeployment(deploymentId);
+    // Non-text media: summarize what was received and let the agent reply.
+    body = reply ?? summarizeTelegramContent(
+      { text, caption, photos, document, video, video_note, audio, voice, animation, sticker, contact, location },
+      mediaGroupId
+    );
   }
+
+  // --- Send the response back to Telegram ---
+  const token = decryptSecret(deployment.secret_enc);
+  // Determine the chat ID to reply in: use the original message's chat.
+  const replyChatId = chatId ?? (message?.forward_from?.chat?.id ?? null);
+  if (replyChatId) {
+    // For media groups, we may need to send to the original chat.
+    const sendMethod = determineTelegramSendMethod(
+      { text, caption, photos, document, video, video_note, audio, voice, animation, sticker, contact, location },
+      mediaGroupId
+    );
+    await sendTelegramResponse(token, replyChatId, body, sendMethod);
+  }
+  else {
+    // Fallback: try to send to the chat ID from the message.
+    if (chatId) {
+      await sendTelegramMessage(deployment.orgId, deployment.agentId, chatId, String(body).slice(0, 4000));
+    }
+  }
+
+  await touchDeployment(deploymentId);
   return { ok: true };
 }
 
@@ -343,4 +617,420 @@ export async function sendTelegramMessage(orgId: string, agentId: string, chatId
   if (!response.ok) throw ApiError.upstream(`Telegram refused the message: ${response.data?.description ?? response.status}`);
   await touchDeployment(deployment.id);
   return { ok: true };
+}
+
+/** Extract attachment info from a Telegram message (any type). */
+function extractTelegramAttachmentInfo(
+  message: any,
+  mediaGroupId?: string | number,
+): { telegramFileId: number | null; telegramUniqueId: string | null; originalFilename: string | null; mimeType: string | null; fileSizeBytes: number | null; fileCategory: string | null; storageObjectKey: string | null } {
+  // Photo message
+  if (message?.photos && message?.photos.length) {
+    const photo = message.photos[message.photos.length - 1]; // highest resolution
+    return {
+      telegramFileId: photo.file_id ?? null,
+      telegramUniqueId: photo.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: photo.mime_type ?? 'image/' + (photo.file_unique_id ? guessImageType(photo.file_unique_id) : 'jpeg'),
+      fileSizeBytes: photo.file_size ?? null,
+      fileCategory: 'image',
+      storageObjectKey: `telegram/photo/${message.message_id}/${photo.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Document message
+  if (message?.document) {
+    const doc = message.document;
+    const fileName = doc.file_name ?? null;
+    // Validate MIME type and filename for security
+    let mimeType = doc.mime_type;
+    if (mimeType) {
+      // Whitelist safe MIME types
+      const safeTypes = ['application/pdf', 'image/', 'video/', 'audio/', 'text/'];
+      const isSafe = safeTypes.some((st) => mimeType.startsWith(st));
+      if (!isSafe) mimeType = 'application/octet-stream';
+    }
+    // Validate filename for path traversal
+    let fileNameSafe = fileName;
+    if (fileNameSafe) {
+      fileNameSafe = fileNameSafe.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 255);
+      if (!fileNameSafe) fileNameSafe = null;
+    }
+    return {
+      telegramFileId: doc.file_id ?? null,
+      telegramUniqueId: doc.file_unique_id ?? null,
+      originalFilename: fileNameSafe,
+      mimeType: mimeType ?? 'application/octet-stream',
+      fileSizeBytes: doc.file_size ?? null,
+      fileCategory: 'document',
+      storageObjectKey: `telegram/document/${doc.file_unique_id}/${fileNameSafe ?? 'unnamed'}`, // will be generated on download
+    };
+  }
+
+  // Video message
+  if (message?.video) {
+    const vid = message.video;
+    return {
+      telegramFileId: vid.file_id ?? null,
+      telegramUniqueId: vid.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: vid.mime_type ?? 'video/mp4',
+      fileSizeBytes: vid.file_size ?? null,
+      fileCategory: 'video',
+      storageObjectKey: `telegram/video/${vid.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Video note message
+  if (message?.video_note) {
+    const note = message.video_note;
+    return {
+      telegramFileId: note.file_id ?? null,
+      telegramUniqueId: note.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: note.mime_type ?? 'video/mp4',
+      fileSizeBytes: note.file_size ?? null,
+      fileCategory: 'video_note',
+      storageObjectKey: `telegram/videonote/${note.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Audio message
+  if (message?.audio) {
+    const aud = message.audio;
+    return {
+      telegramFileId: aud.file_id ?? null,
+      telegramUniqueId: aud.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: aud.mime_type ?? 'audio/mp3',
+      fileSizeBytes: aud.file_size ?? null,
+      fileCategory: 'audio',
+      storageObjectKey: `telegram/audio/${aud.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Voice message
+  if (message?.voice) {
+    const vox = message.voice;
+    return {
+      telegramFileId: vox.file_id ?? null,
+      telegramUniqueId: vox.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: vox.mime_type ?? 'audio/ogg',
+      fileSizeBytes: vox.file_size ?? null,
+      fileCategory: 'voice',
+      storageObjectKey: `telegram/voice/${vox.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Animation/GIF
+  if (message?.animation) {
+    const anim = message.animation;
+    return {
+      telegramFileId: anim.file_id ?? null,
+      telegramUniqueId: anim.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: anim.mime_type ?? 'image/gif',
+      fileSizeBytes: anim.file_size ?? null,
+      fileCategory: 'animation',
+      storageObjectKey: `telegram/animation/${anim.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Sticker
+  if (message?.sticker) {
+    const sticker = message.sticker;
+    return {
+      telegramFileId: sticker.file_id ?? null,
+      telegramUniqueId: sticker.file_unique_id ?? null,
+      originalFilename: null,
+      mimeType: sticker.mime_type ?? 'application/sticker',
+      fileSizeBytes: sticker.file_size ?? null,
+      fileCategory: 'sticker',
+      storageObjectKey: `telegram/sticker/${sticker.file_unique_id}`, // will be generated on download
+    };
+  }
+
+  // Contact message
+  if (message?.contact) {
+    const cnt = message.contact;
+    return {
+      telegramFileId: null,
+      telegramUniqueId: null,
+      originalFilename: null,
+      mimeType: null,
+      fileSizeBytes: null,
+      fileCategory: 'contact',
+      storageObjectKey: `telegram/contact/${cnt.user_id}`, // metadata only
+    };
+  }
+
+  // Location message
+  if (message?.location) {
+    const loc = message.location;
+    return {
+      telegramFileId: null,
+      telegramUniqueId: null,
+      originalFilename: null,
+      mimeType: null,
+      fileSizeBytes: null,
+      fileCategory: 'location',
+      storageObjectKey: `telegram/location/${loc.latitude},${loc.longitude}`, // metadata only
+    };
+  }
+
+  // Fallback: return a minimal pending record.
+  return {
+    telegramFileId: null,
+    telegramUniqueId: null,
+    originalFilename: null,
+    mimeType: null,
+    fileSizeBytes: null,
+    fileCategory: 'unknown',
+    storageObjectKey: null,
+  };
+}
+
+/** Guess image MIME type from file_unique_id pattern (best-effort). */
+function guessImageType(uniqueId: string): string {
+  // Telegram file_unique_id patterns can hint at the type, but we default to jpeg.
+  // This is only used as a fallback when mime_type is missing.
+  return 'jpeg';
+}
+
+/** Build a human-readable summary of Telegram user message content for the AI agent. */
+function buildTelegramUserMessage(
+  content: {
+    text?: string;
+    caption?: string;
+    photos?: any[];
+    document?: any;
+    video?: any;
+    video_note?: any;
+    audio?: any;
+    voice?: any;
+    animation?: any;
+    sticker?: any;
+    contact?: any;
+    location?: any;
+  },
+  mediaGroupId?: string | number,
+): string {
+  const parts: string[] = [];
+  if (content.text) parts.push(`Text: ${content.text}`);
+  if (content.caption) parts.push(`Caption: ${content.caption}`);
+  if (content.photos && content.photos.length) parts.push(`Photo(s): ${content.photos.length} image(s)`);
+  if (content.document) parts.push(`Document: ${content.document.file_name ?? 'unnamed'} (${content.document.file_size ?? '?'} bytes)`);
+  if (content.video) parts.push(`Video: ${content.video.file_size ?? '?'} bytes`);
+  if (content.video_note) parts.push(`Video note: ${content.video_note.file_size ?? '?'} bytes`);
+  if (content.audio) parts.push(`Audio: ${content.audio.file_size ?? '?'} bytes`);
+  if (content.voice) parts.push(`Voice: ${content.voice.file_size ?? '?'} bytes`);
+  if (content.animation) parts.push(`Animation/GIF: ${content.animation.file_size ?? '?'} bytes`);
+  if (content.sticker) parts.push(`Sticker`);
+  if (content.contact) parts.push(`Contact: ${content.contact.first_name ?? 'unknown'}${content.contact.last_name ? ' ' + content.contact.last_name : ''}`);
+  if (content.location) parts.push(`Location: lat=${content.location.latitude}, lon=${content.location.longitude}`);
+  return parts.join(' · ');
+}
+
+/** Summarize Telegram content for agent replies on non-text messages. */
+function summarizeTelegramContent(
+  content: {
+    text?: string;
+    caption?: string;
+    photos?: any[];
+    document?: any;
+    video?: any;
+    video_note?: any;
+    audio?: any;
+    voice?: any;
+    animation?: any;
+    sticker?: any;
+    contact?: any;
+    location?: any;
+  },
+  mediaGroupId?: string | number,
+): string {
+  const parts: string[] = [];
+  if (content.text) parts.push(content.text);
+  if (content.caption) parts.push(content.caption);
+  if (content.photos && content.photos.length) parts.push(`${content.photos.length} photo(s)`);
+  if (content.document) parts.push(`Document: ${content.document.file_name ?? 'unnamed'}`);
+  if (content.video) parts.push(`Video (${content.video.file_size ?? '?'} bytes)`);
+  if (content.video_note) parts.push(`Video note (${content.video_note.file_size ?? '?'} bytes)`);
+  if (content.audio) parts.push(`Audio (${content.audio.file_size ?? '?'} bytes)`);
+  if (content.voice) parts.push(`Voice (${content.voice.file_size ?? '?'} bytes)`);
+  if (content.animation) parts.push(`Animation/GIF (${content.animation.file_size ?? '?'} bytes)`);
+  if (content.contact) parts.push('Contact');
+  if (content.location) parts.push('Location');
+  return parts.join('; ') || 'Received media content';
+}
+
+/** Determine the Telegram API method to use for sending a response. */
+function determineTelegramSendMethod(
+  content: { text?: string; caption?: string; photos?: any[]; document?: any; video?: any; video_note?: any; audio?: any; voice?: any; animation?: any; sticker?: any; contact?: any; location?: any },
+  mediaGroupId?: string | number,
+): { method: string; params: Record<string, unknown> } {
+  const photos = content.photos;
+  const document = content.document;
+  const video = content.video;
+  const video_note = content.video_note;
+  const audio = content.audio;
+  const voice = content.voice;
+  const animation = content.animation;
+
+  // Media group / album
+  if (mediaGroupId !== undefined) {
+    return {
+      method: 'sendMediaGroup',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        media_group_id: String(mediaGroupId),
+      },
+    };
+  }
+
+  // Document
+  if (document) {
+    return {
+      method: 'sendDocument',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        document: document.file_id,
+        filename: document.file_name ?? undefined,
+        caption: content.caption ?? undefined,
+      },
+    };
+  }
+
+  // Video
+  if (video) {
+    return {
+      method: 'sendVideo',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        video: video.file_id,
+        caption: content.caption ?? undefined,
+      },
+    };
+  }
+
+  // Video note
+  if (video_note) {
+    return {
+      method: 'sendVideoNote',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        video_note: video_note.file_id,
+      },
+    };
+  }
+
+  // Audio
+  if (audio) {
+    return {
+      method: 'sendAudio',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        audio: audio.file_id,
+        caption: content.caption ?? undefined,
+      },
+    };
+  }
+
+  // Voice
+  if (voice) {
+    return {
+      method: 'sendVoice',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        voice: voice.file_id,
+      },
+    };
+  }
+
+  // Animation/GIF
+  if (animation) {
+    return {
+      method: 'sendAnimation',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        animation: animation.file_id,
+      },
+    };
+  }
+
+  // Sticker
+  if (content.sticker) {
+    return {
+      method: 'sendSticker',
+      params: {
+        chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+        sticker: content.sticker.file_id,
+      },
+    };
+  }
+
+  // Contact
+  if (content.contact) {
+    return {
+      method: 'contact',
+      params: {
+        phone_number: content.contact.phone_number,
+        first_name: content.contact.first_name,
+        last_name: content.contact.last_name ?? undefined,
+      },
+    };
+  }
+
+  // Location
+  if (content.location) {
+    return {
+      method: 'location',
+      params: {
+        latitude: content.location.latitude,
+        longitude: content.location.longitude,
+      },
+    };
+  }
+
+  // Text message (default)
+  return {
+    method: 'sendMessage',
+    params: {
+      chat_id: content.text ? (content.text.match(/^\d+$/) ? content.text : undefined) : undefined,
+      text: content.text ?? '',
+    },
+  };
+}
+
+/** Send a response back to Telegram using the appropriate API method. */
+async function sendTelegramResponse(
+  token: string,
+  chatId: string,
+  text: string,
+  sendMethod: { method: string; params: Record<string, unknown> },
+) {
+  const method = sendMethod.method;
+  const params: Record<string, unknown> = {
+    chat_id: sendMethod.params.chat_id,
+  };
+  // Add method-specific parameters
+  for (const [key, value] of Object.entries(sendMethod.params)) {
+    if (key !== 'chat_id') params[key] = value;
+  }
+  // Truncate text for methods that support caption/annotations
+  const finalText = String(text).slice(0, 4000);
+  // Some methods use caption instead of text
+  if (method === 'sendDocument' || method === 'sendPhoto' || method === 'sendVideo' || method === 'sendAnimation') {
+    // The params already include the media and caption; we just need text for simple cases.
+  }
+  try {
+    await requestJson(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      body: params,
+      timeoutMs: 20000,
+    });
+  } catch (error) {
+    logger.warn('telegram response send failed', { method, chatId, error: (error as Error).message });
+  }
 }
