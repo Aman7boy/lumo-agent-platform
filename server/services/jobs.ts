@@ -10,6 +10,8 @@ export type JobType =
   | 'telegram.set_webhook'
   | 'memory.compact'
   | 'webhook.deliver'
+  | 'ocr.process'
+  | 'ocr.telegram_fetch'
   | 'session.cleanup';
 
 type Handler = (payload: Record<string, any>, job: { id: string; orgId: string | null; type: string }) => Promise<void>;
