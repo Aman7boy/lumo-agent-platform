@@ -19,6 +19,7 @@ import {
   MessagesSquare,
   Mic,
   Plug,
+  Send,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -62,6 +63,7 @@ const WORKSPACE_NAV: { title: string; items: NavItem[] }[] = [
     title: 'Operate',
     items: [
       { to: '/app/automations', label: 'Automations', icon: <Workflow className="h-4 w-4" /> },
+      { to: '/app/delivery', label: 'Agent delivery', icon: <Send className="h-4 w-4" /> },
       { to: '/app/deployments', label: 'Deployments & API', icon: <KeyRound className="h-4 w-4" /> },
       { to: '/app/usage', label: 'Usage & analytics', icon: <BarChart3 className="h-4 w-4" /> },
     ],
@@ -305,6 +307,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
               if (item.to === '/app/providers' || item.to === '/app/voice') return can('provider.read') || can('voice.read');
               if (item.to === '/app/tools' || item.to === '/app/integrations') return can('tool.read') || can('integration.read');
               if (item.to === '/app/automations') return can('workflow.read');
+              if (item.to === '/app/delivery') return can('deployment.read');
               if (item.to === '/app/deployments') return can('deployment.read') || can('apikey.read');
               if (item.to === '/app/usage') return can('usage.read');
               if (item.to === '/app/team') return can('member.read');

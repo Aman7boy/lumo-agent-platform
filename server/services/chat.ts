@@ -29,6 +29,8 @@ export interface ChatTurnInput {
   channel: string;
   userMessage: string;
   attachments?: { name: string; text: string }[];
+  /** Optional server-side cap on tools for this turn (public Telegram access). */
+  allowedToolKeys?: string[];
   signal?: AbortSignal;
 }
 
@@ -387,6 +389,9 @@ export async function* agentStream(input: ChatTurnInput): AsyncGenerator<ChatEve
 
   const runtimePromise = (async () => {
     const runtime = await getAgentRuntime(input.orgId, input.agentId);
+    if (input.allowedToolKeys) {
+      runtime.tools = runtime.tools.filter((tool) => input.allowedToolKeys!.includes(tool.key));
+    }
     await assertTokenBudget(input.orgId);
     const historyLimit =
       runtime.agent.memory_mode === 'disabled'

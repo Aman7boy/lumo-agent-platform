@@ -21,6 +21,9 @@ import BillingPage from './pages/billing';
 import SettingsPage from './pages/settings';
 import AdminPage from './pages/admin';
 import PublicChatPage from './pages/public-chat';
+import DeliveryPage from './pages/delivery';
+import ClientAgentPage from './pages/client-agent';
+import OnboardPage from './pages/onboard';
 
 function DocumentTitle() {
   const brandName = useBrandName();
@@ -76,6 +79,8 @@ export default function App() {
         />
         <Route path="/chat/:key" element={<PublicChatPage />} />
         <Route path="/embed/:key" element={<PublicChatPage embed />} />
+        <Route path="/a/:key" element={<ClientAgentPage />} />
+        <Route path="/onboard/:token" element={<OnboardPage />} />
         <Route
           path="/app/*"
           element={
@@ -95,6 +100,7 @@ export default function App() {
                     <Route path="tools" element={<ToolsPage />} />
                     <Route path="integrations" element={<IntegrationsPage />} />
                     <Route path="automations" element={<AutomationsPage />} />
+                    <Route path="delivery" element={<DeliveryPage />} />
                     <Route path="deployments" element={<DeploymentsPage />} />
                     <Route path="usage" element={<UsagePage />} />
                     <Route path="team" element={<TeamPage />} />

@@ -18,6 +18,8 @@ import { workflowsRouter } from './routes/workflows.js';
 import { insightsRouter, publicPlansRouter } from './routes/insights.js';
 import { adminRouter } from './routes/admin.js';
 import { apiV1Router, publicRouter, widgetScriptHandler } from './routes/public.js';
+import { deliveryRouter } from './routes/delivery.js';
+import { deliveryPublicRouter } from './routes/delivery-public.js';
 import { logger } from './lib/logger.js';
 
 export function createApp() {
@@ -54,7 +56,15 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  // Keep the raw body for webhook signature checks (WhatsApp X-Hub-Signature-256).
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as any).rawBody = buf;
+      },
+    }),
+  );
   app.use(express.urlencoded({ extended: false, limit: '1mb' }));
   app.use(attachAuth);
   app.use('/api', rateLimit());
@@ -137,11 +147,13 @@ export function createApp() {
   app.use('/api/knowledge', knowledgeRouter);
   app.use('/api/conversations', conversationsRouter);
   app.use('/api/deployments', deploymentsRouter);
+  app.use('/api/delivery', deliveryRouter);
   app.use('/api/api-keys', apiKeysRouter);
   app.use('/api/webhooks', webhooksRouter);
   app.use('/api/workflows', workflowsRouter);
   app.use('/api/dashboard', insightsRouter);
   app.use('/api/public', publicPlansRouter);
+  app.use('/api/public/delivery', deliveryPublicRouter);
   app.use('/api/public', publicRouter);
   app.use('/api/v1', apiV1Router);
   app.use('/api/admin', adminRouter);

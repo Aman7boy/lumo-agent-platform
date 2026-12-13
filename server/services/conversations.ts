@@ -185,7 +185,7 @@ export async function deleteConversation(orgId: string, conversationId: string) 
 export async function resolveExternalConversation(
   orgId: string,
   agentId: string,
-  channel: 'telegram' | 'api' | 'widget' | 'link' | 'workflow',
+  channel: 'telegram' | 'api' | 'widget' | 'link' | 'whatsapp' | 'workflow',
   externalRef: string,
   title?: string,
 ): Promise<string> {

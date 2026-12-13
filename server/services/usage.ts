@@ -1,7 +1,14 @@
 import { dbOne, withTenant, type Q } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
 
-export type UsageKind = 'tokens_in' | 'tokens_out' | 'tool_execution' | 'voice_chars' | 'embedding_tokens' | 'storage_bytes';
+export type UsageKind =
+  | 'tokens_in'
+  | 'tokens_out'
+  | 'tool_execution'
+  | 'voice_chars'
+  | 'embedding_tokens'
+  | 'storage_bytes'
+  | 'channel_message';
 
 export interface PlanLimits {
   id: string;
