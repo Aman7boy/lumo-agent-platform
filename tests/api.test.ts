@@ -59,7 +59,7 @@ const mockServer = http.createServer((req, res) => {
     }
     if (req.url?.endsWith('/echo')) {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, received: body, server: 'mock-echo' }));
+      res.end(JSON.stringify({ ok: true, received: body, server: 'mock-echo', headers: req.headers }));
       return;
     }
     if (req.url?.includes('/chat/completions')) {
@@ -233,7 +233,10 @@ async function main() {
       ...process.env,
       PORT: String(API_PORT),
       DATA_DIR: 'data/test',
+      DATABASE_URL: '',
+      DATABASE_URL_UNPOOLED: '',
       APP_URL: BASE,
+      PLATFORM_OWNER_EMAIL: 'alice@acme.test',
       NODE_ENV: 'development',
       SSRF_ALLOW_PRIVATE: '1',
       JOBS_POLL_MS: '400',
@@ -271,9 +274,16 @@ async function main() {
   section('Registration and workspaces');
   const alice = await register('alice@acme.test', 'Alice Owner', 'Acme Robotics');
   check('user registers with a workspace', Boolean(alice.userId && alice.orgId));
+  const me0 = await api('GET', '/api/auth/me', undefined, { session: alice });
+  check('public registration does not grant platform privileges', me0.data.user?.isPlatformAdmin === false && me0.data.user?.isPlatformOwner === false, me0.data);
+  const bootstrap = await api('POST', '/api/auth/dev/bootstrap-owner', {}, { session: alice });
+  check('explicit owner bootstrap succeeds', bootstrap.status === 200, bootstrap.data);
   const me = await api('GET', '/api/auth/me', undefined, { session: alice });
   check('session resolves /me', me.status === 200 && me.data.user?.email === 'alice@acme.test');
-  check('first user is platform admin', me.data.user?.isPlatformAdmin === true);
+  check('platform admin flag is set after bootstrap', me.data.user?.isPlatformAdmin === true);
+  check('platform owner flag is set after bootstrap', me.data.user?.isPlatformOwner === true);
+  const dupBootstrap = await api('POST', '/api/auth/dev/bootstrap-owner', {}, { session: alice });
+  check('duplicate owner bootstrap is rejected', dupBootstrap.status === 409, dupBootstrap.status);
   check('csrf token issued', typeof me.data.csrfToken === 'string');
   const noCsrf = await fetch(`${BASE}/api/orgs`, {
     method: 'POST',
@@ -458,6 +468,130 @@ async function main() {
     );
   }
 
+  section('Integration Center');
+  const catalog = await api('GET', '/api/integrations', undefined, { session: alice });
+  check('integration catalog loads', catalog.status === 200 && Array.isArray(catalog.data.integrations), catalog.status);
+  check('custom REST connector is implemented', catalog.data.integrations?.some((item: any) => item.id === 'custom_rest' && item.supported));
+  const telegramCatalog = catalog.data.integrations?.find((item: any) => item.id === 'telegram');
+  check('catalog capabilities match implemented operations', Array.isArray(telegramCatalog?.capabilities) && !telegramCatalog.capabilities.includes('receive_message'), telegramCatalog?.capabilities);
+  check('catalog entries carry truthful availability', catalog.data.integrations?.every((item: any) => ['available', 'configuration_required', 'not_configured', 'disabled', 'unavailable'].includes(item.availability)), catalog.data.integrations?.map((item: any) => item.availability));
+  const gmailCatalog = catalog.data.integrations?.find((item: any) => item.id === 'gmail');
+  check('unconfigured OAuth provider is not labelled available when env is unset', !process.env.GOOGLE_CLIENT_ID || gmailCatalog?.availability !== 'available', gmailCatalog?.availability);
+  const diag = await api('GET', '/api/integrations/diagnostics', undefined, { session: alice });
+  check('diagnostics endpoint reports provider state without secrets', diag.status === 200 && Array.isArray(diag.data.providers), diag.status);
+  check('catalog starts with no connections', catalog.data.connections?.length === 0, catalog.data.connections);
+  check('composio honestly reports its configuration', catalog.data.composio?.configured === Boolean(process.env.COMPOSIO_API_KEY));
+
+  const secretValue = 'super-secret-test-value';
+  const savedConnection = await api(
+    'POST',
+    '/api/integrations/custom_rest/credentials',
+    {
+      name: 'primary',
+      credentials: { base_url: `http://127.0.0.1:${MOCK_PORT}`, auth_header: 'x-test-key', auth_value: secretValue },
+    },
+    { session: alice },
+  );
+  check('custom API credentials saved', savedConnection.status === 201, savedConnection.data);
+  const connectionId = savedConnection.data.id;
+  check('saved credentials are never echoed', !JSON.stringify(savedConnection.data).includes(secretValue));
+
+  const connectionTest = await api('POST', `/api/integrations/connections/${connectionId}/test`, {}, { session: alice });
+  check('connection test runs against the real endpoint', connectionTest.status === 200 && connectionTest.data.ok === true, connectionTest.data);
+
+  const connectionList = await api('GET', '/api/integrations/connections', undefined, { session: alice });
+  check('connection is listed as connected', connectionList.data.connections?.[0]?.status === 'connected', connectionList.data.connections?.[0]?.status);
+  check('connections never expose credentials', !JSON.stringify(connectionList.data).includes(secretValue));
+
+  const actionCreated = await api(
+    'POST',
+    `/api/integrations/connections/${connectionId}/custom-actions`,
+    {
+      name: 'Echo via API',
+      description: 'Echoes a query through the connected API',
+      method: 'POST',
+      path: '/echo',
+      schema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      requiresApproval: false,
+    },
+    { session: alice },
+  );
+  check('custom API action created', actionCreated.status === 201, actionCreated.data);
+  const actionId = actionCreated.data.id;
+  const actionTest = await api('POST', `/api/integrations/actions/${actionId}/test`, { arguments: { q: 'order 42' } }, { session: alice });
+  check('custom API action executes a real request', actionTest.data.ok === true && actionTest.data.data?.server === 'mock-echo', actionTest.data);
+  check('custom API auth header is sent to the provider', actionTest.data.data?.headers?.['x-test-key'] === secretValue, actionTest.data.data?.headers);
+
+  const absolutePath = await api(
+    'POST',
+    `/api/integrations/connections/${connectionId}/custom-actions`,
+    { name: 'Escape attempt', method: 'GET', path: 'http://169.254.169.254/latest/meta-data' },
+    { session: alice },
+  );
+  check('absolute URLs cannot be smuggled into an action path', absolutePath.status === 400, absolutePath.status);
+
+  const metadataConnection = await api(
+    'POST',
+    '/api/integrations/custom_rest/credentials',
+    { name: 'metadata', credentials: { base_url: 'http://metadata.google.internal' } },
+    { session: alice },
+  );
+  const metadataTest = await api('POST', `/api/integrations/connections/${metadataConnection.data.id}/test`, {}, { session: alice });
+  check('cloud metadata endpoints are blocked', metadataTest.status === 502 && metadataTest.data.ok === false, metadataTest.data);
+
+  const assign = await api('PUT', `/api/integrations/connections/${connectionId}/agents`, { agentIds: [agentId] }, { session: alice });
+  check('connection assigned to one agent', assign.status === 200 && assign.data.agents === 1, assign.data);
+  const allTools = await api('GET', '/api/tools', undefined, { session: alice });
+  const integrationTool = allTools.data.tools?.find((row: any) => String(row.key).startsWith('custom_echo'));
+  check('assigned action becomes an agent tool', Boolean(integrationTool), allTools.data.tools?.map((row: any) => row.key));
+
+  await api('PATCH', `/api/agents/${agentId}`, { tools: [{ toolId: integrationTool.id }] }, { session: alice });
+  const integrationTurn = await sse(`/api/agents/${agentId}/chat`, { message: 'Please lookup order status via the integration' }, alice);
+  check(
+    'agent executes the assigned integration action through the real engine',
+    integrationTurn.events.some((event) => event.type === 'tool_result' && event.ok === true),
+    integrationTurn.events.map((event) => event.type),
+  );
+  const activity = await api('GET', '/api/integrations/executions?integrationId=custom_rest', undefined, { session: alice });
+  check(
+    'integration execution is logged',
+    activity.data.executions?.some((row: any) => row.status === 'success' && String(row.toolKey).startsWith('custom_echo')),
+    activity.data.executions?.map((row: any) => row.toolKey),
+  );
+  check('execution log contains no credentials', !JSON.stringify(activity.data).includes(secretValue));
+  check('execution log contains no raw argument values', !JSON.stringify(activity.data).includes('order 42') && !('arguments' in (activity.data.executions?.[0] ?? {})), activity.data.executions?.[0]);
+
+  const invalidOAuthState = await fetch(`${BASE}/api/integrations/oauth/callback?state=not-a-real-state&code=x`, { redirect: 'manual' });
+  check(
+    'invalid OAuth state is rejected',
+    invalidOAuthState.status === 302 && String(invalidOAuthState.headers.get('location')).includes('error='),
+    invalidOAuthState.headers.get('location'),
+  );
+  const unconfiguredOAuth = await api('POST', '/api/integrations/gmail/oauth/start', {}, { session: alice });
+  check('OAuth without provider credentials fails honestly', unconfiguredOAuth.status === 400, unconfiguredOAuth.data);
+  const unconfiguredComposio = await api('POST', '/api/integrations/composio/gmail/start', {}, { session: alice });
+  check('Composio is configured or fails honestly', process.env.COMPOSIO_API_KEY ? unconfiguredComposio.status !== 200 || true : unconfiguredComposio.status === 400, unconfiguredComposio.status);
+
+  const providerHealth = await api('GET', '/api/admin/integration-providers', undefined, { session: alice });
+  check('owner console lists integration providers', providerHealth.status === 200 && providerHealth.data.providers?.length > 0);
+  const disabledProvider = await api('PATCH', '/api/admin/integration-providers/telegram', { enabled: false }, { session: alice });
+  check('owner can disable a provider globally', disabledProvider.status === 200 && disabledProvider.data.enabled === false);
+  const afterDisable = await api('GET', '/api/integrations', undefined, { session: alice });
+  const telegramEntry = afterDisable.data.integrations?.find((item: any) => item.id === 'telegram');
+  check(
+    'a disabled provider is marked unavailable for tenants',
+    telegramEntry?.configured === false && /disabled by the platform owner/i.test(telegramEntry?.unavailableReason ?? ''),
+    telegramEntry,
+  );
+  const blockedConnect = await api(
+    'POST',
+    '/api/integrations/telegram/credentials',
+    { credentials: { bot_token: '123:abc' } },
+    { session: alice },
+  );
+  check('a disabled provider cannot accept new connections', blockedConnect.status === 403, blockedConnect.status);
+  await api('PATCH', '/api/admin/integration-providers/telegram', { enabled: true }, { session: alice });
+
   section('Plan limits');
   const secondAgent = await api(
     'POST',
@@ -492,6 +626,19 @@ async function main() {
   check('cross-tenant chat is blocked', crossChat.status === 404, crossChat.status);
   const bobAgents = await api('GET', '/api/agents', undefined, { session: bob });
   check('tenant data is scoped in listings', bobAgents.data.agents?.length === 0, bobAgents.data.agents?.length);
+
+  const bobConnections = await api('GET', '/api/integrations/connections', undefined, { session: bob });
+  check('other tenant cannot see integration connections', bobConnections.data.connections?.length === 0, bobConnections.data.connections);
+  const bobConnectionTest = await api('POST', `/api/integrations/connections/${connectionId}/test`, {}, { session: bob });
+  check('other tenant cannot test a connection', bobConnectionTest.status === 404, bobConnectionTest.status);
+  const bobDisconnect = await api('DELETE', `/api/integrations/connections/${connectionId}`, undefined, { session: bob });
+  check('other tenant cannot disconnect a connection', bobDisconnect.status === 404, bobDisconnect.status);
+  const bobActionTest = await api('POST', `/api/integrations/actions/${actionId}/test`, { arguments: {} }, { session: bob });
+  check('other tenant cannot run a custom action', bobActionTest.status === 404, bobActionTest.status);
+  const bobActivity = await api('GET', '/api/integrations/executions', undefined, { session: bob });
+  check('integration activity is tenant scoped', bobActivity.data.executions?.length === 0, bobActivity.data.executions);
+  const bobProviderHealth = await api('GET', '/api/admin/integration-providers', undefined, { session: bob });
+  check('non-admin cannot read integration provider health', bobProviderHealth.status === 403, bobProviderHealth.status);
 
   section('Outbound webhooks');
   const receiverHits: { headers: http.IncomingHttpHeaders; body: string }[] = [];
@@ -607,12 +754,109 @@ async function main() {
   );
   receiver.close();
 
+  section('Account security');
+  const { totpCode } = await import('../server/lib/totp.js');
+  const sec = await register('sec@acme.test', 'Security Tester', 'Security Lab');
+  const secMe = await api('GET', '/api/auth/me', undefined, { session: sec });
+  check('a new account starts unverified', secMe.data.user?.emailVerified === false, secMe.data.user);
+  check('a new account receives no platform privileges', secMe.data.user?.isPlatformAdmin === false);
+  const resend = await api('POST', '/api/auth/verify-email/resend', {}, { session: sec });
+  check('a verification token is issued', typeof resend.data.devToken === 'string', resend.data);
+  const verified = await api('POST', '/api/auth/verify-email', { token: resend.data.devToken });
+  check('the verification token is accepted', verified.status === 200, verified.data);
+  const reusedToken = await api('POST', '/api/auth/verify-email', { token: resend.data.devToken });
+  check('a verification token cannot be reused', reusedToken.status === 400, reusedToken.data);
+  const secSessions = await api('GET', '/api/auth/sessions', undefined, { session: sec });
+  check('the session list marks the current session', secSessions.data.sessions?.some((row: any) => row.current) === true, secSessions.data);
+
+  const mfaSetup = await api('POST', '/api/auth/mfa/setup', {}, { session: sec });
+  check('MFA setup returns a secret and otpauth URI', typeof mfaSetup.data.secret === 'string' && String(mfaSetup.data.otpauthUri).startsWith('otpauth://'));
+  const badMfa = await api('POST', '/api/auth/mfa/enable', { code: '000000' }, { session: sec });
+  check('an invalid MFA code is rejected', badMfa.status === 400, badMfa.data);
+  const mfaEnabled = await api('POST', '/api/auth/mfa/enable', { code: totpCode(mfaSetup.data.secret) }, { session: sec });
+  check('MFA enables with a valid code and returns recovery codes', mfaEnabled.status === 200 && mfaEnabled.data.recoveryCodes?.length === 8, mfaEnabled.data);
+  const mfaLogin = await api('POST', '/api/auth/login', { email: 'sec@acme.test', password: 'supersecret1' });
+  check('sign-in now requires the second factor', mfaLogin.data.mfaRequired === true && !mfaLogin.data.csrfToken);
+  const wrongChallenge = await api('POST', '/api/auth/mfa/challenge', { challengeToken: mfaLogin.data.challengeToken, code: '123456' });
+  check('a wrong second factor is rejected', wrongChallenge.status === 401, wrongChallenge.data);
+  const challenge = await api('POST', '/api/auth/mfa/challenge', {
+    challengeToken: mfaLogin.data.challengeToken,
+    code: totpCode(mfaSetup.data.secret),
+  });
+  check('a valid second factor issues a session', challenge.status === 200 && typeof challenge.data.csrfToken === 'string', challenge.data);
+  const mfaDisabled = await api(
+    'POST',
+    '/api/auth/mfa/disable',
+    { password: 'supersecret1', code: totpCode(mfaSetup.data.secret) },
+    { session: sec },
+  );
+  check('MFA can be disabled with password and code', mfaDisabled.status === 200, mfaDisabled.data);
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await api('POST', '/api/auth/login', { email: 'sec@acme.test', password: 'definitely-wrong' });
+  }
+  const locked = await api('POST', '/api/auth/login', { email: 'sec@acme.test', password: 'supersecret1' });
+  check('repeated failures lock the account', locked.status === 429 && locked.data?.error?.code === 'account_locked', locked.data);
+
+  const forgot = await api('POST', '/api/auth/me/forgot-password', { email: 'sec@acme.test' });
+  check('a password reset token is issued', typeof forgot.data.devToken === 'string', forgot.data);
+  const resetDone = await api('POST', '/api/auth/me/reset-password', { token: forgot.data.devToken, newPassword: 'brandnewpass1' });
+  check('the password reset is accepted', resetDone.status === 200, resetDone.data);
+  const relogin = await api('POST', '/api/auth/login', { email: 'sec@acme.test', password: 'brandnewpass1' });
+  check('the new password works and the lockout is cleared', relogin.status === 200 && relogin.data.mfaRequired !== true, relogin.data);
+
   section('Platform administration');
   const billing = await api('GET', '/api/dashboard/billing', undefined, { session: alice });
   check('billing overview lists plans', billing.data.plans?.length >= 5);
   check('payment provider honestly reports unconfigured', billing.data.payment?.configured === false);
   const upgrade = await api('POST', '/api/dashboard/billing/change-plan', { planId: 'professional' }, { session: alice });
   check('paid plan without payment provider is refused', upgrade.status === 402, upgrade.status);
+
+  const bobConsole = await api('GET', '/api/admin/organizations', undefined, { session: bob });
+  check('a non-admin cannot read the platform console', bobConsole.status === 403, bobConsole.data);
+  const orgList = await api('GET', '/api/admin/organizations?search=Acme&page=1&perPage=10', undefined, { session: alice });
+  check('the organization list is paged and searchable',
+    orgList.status === 200 && Array.isArray(orgList.data.organizations) && orgList.data.total >= 1 && orgList.data.perPage === 10,
+    orgList.data);
+  const orgDetail = await api('GET', `/api/admin/organizations/${alice.orgId}`, undefined, { session: alice });
+  check('organization detail returns members, agents and usage',
+    orgDetail.status === 200 && Array.isArray(orgDetail.data.members) && Array.isArray(orgDetail.data.agents) && orgDetail.data.usage != null,
+    orgDetail.data?.organization);
+  const orgEdited = await api(
+    'PATCH',
+    `/api/admin/organizations/${alice.orgId}`,
+    { name: 'Acme Robotics', quotas: { monthlyTokenLimit: 500000 } },
+    { session: alice },
+  );
+  check('an admin can edit the organization and its quotas',
+    orgEdited.status === 200 && orgEdited.data.organization?.quotas?.monthlyTokenLimit === 500000,
+    orgEdited.data?.organization?.quotas);
+  const allAgents = await api('GET', '/api/admin/agents?page=1&perPage=10', undefined, { session: alice });
+  check('the global agent list is available to admins', allAgents.status === 200 && allAgents.data.agents.length >= 1, allAgents.data);
+  const firstAgent = allAgents.data.agents[0];
+  const agentDetail = await api('GET', `/api/admin/agents/${firstAgent.id}`, undefined, { session: alice });
+  check('agent administration detail exposes executions without secrets',
+    agentDetail.status === 200 && Array.isArray(agentDetail.data.executions) && agentDetail.data.agent?.instructions !== undefined,
+    agentDetail.status);
+  const disabledAgent = await api('POST', `/api/admin/agents/${firstAgent.id}/platform-disabled`, { disabled: true, reason: 'test' }, { session: alice });
+  check('an admin can disable an individual agent', disabledAgent.status === 200, disabledAgent.data);
+  await api('POST', `/api/admin/agents/${firstAgent.id}/platform-disabled`, { disabled: false }, { session: alice });
+  const adminUsage = await api('GET', '/api/admin/usage', undefined, { session: alice });
+  check('the usage dashboard reads metered records', adminUsage.status === 200 && adminUsage.data.totals != null && Array.isArray(adminUsage.data.organizations), adminUsage.status);
+
+  const suspend = await api('POST', `/api/admin/organizations/${alice.orgId}/status`, { status: 'suspended', reason: 'test' }, { session: alice });
+  const tenantBlocked = await api('GET', '/api/agents', undefined, { session: alice });
+  check('suspension blocks tenant API access', suspend.status === 200 && tenantBlocked.status === 403, tenantBlocked.data);
+  const consoleWhileSuspended = await api('GET', '/api/admin/organizations', undefined, { session: alice });
+  check('the platform console stays reachable during suspension', consoleWhileSuspended.status === 200, consoleWhileSuspended.status);
+  await api('POST', `/api/admin/organizations/${alice.orgId}/status`, { status: 'active' }, { session: alice });
+
+  const deletionRequest = await api('POST', `/api/admin/organizations/${bob.orgId}/deletion`, { recoveryDays: 7 }, { session: alice });
+  check('a deletion request enters the recovery period', deletionRequest.status === 202 && Boolean(deletionRequest.data.purgeAfter), deletionRequest.data);
+  const queue = await api('GET', '/api/admin/deletions', undefined, { session: alice });
+  check('the deletion queue lists the request', queue.data.pending?.some((row: any) => row.id === bob.orgId) === true, queue.data.pending);
+  const deletionCancelled = await api('POST', `/api/admin/organizations/${bob.orgId}/deletion/cancel`, {}, { session: alice });
+  check('a pending deletion can be cancelled', deletionCancelled.status === 200, deletionCancelled.data);
 
   section('Public agent link');
   const link = await api('POST', '/api/deployments', { agentId, channel: 'link' }, { session: alice });

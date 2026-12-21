@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { dbQuery } from '../db/index.js';
 import { logger } from '../lib/logger.js';
+import { orgIsActive } from './org-status.js';
 
 export type JobType =
   | 'knowledge.process'
@@ -8,10 +9,12 @@ export type JobType =
   | 'workflow.run'
   | 'workflow.schedule'
   | 'telegram.set_webhook'
+  | 'telegram.retry'
   | 'memory.compact'
   | 'webhook.deliver'
   | 'ocr.process'
   | 'ocr.telegram_fetch'
+  | 'browser.cleanup'
   | 'session.cleanup';
 
 type Handler = (payload: Record<string, any>, job: { id: string; orgId: string | null; type: string }) => Promise<void>;
@@ -20,6 +23,7 @@ const handlers = new Map<string, Handler>();
 let timer: NodeJS.Timeout | null = null;
 let running = false;
 let lastScheduleSweep = 0;
+let lastBrowserCleanup = 0;
 
 export function registerHandler(type: JobType, handler: Handler) {
   handlers.set(type, handler);
@@ -45,10 +49,9 @@ export async function enqueue(
   return rows[0]!.id;
 }
 
-async function claimJob(): Promise<{ id: string; type: string; org_id: string | null; payload: any; attempts: number } | null> {
+async function claimJob(): Promise<{ id: string; type: string; org_id: string | null; payload: any; attempts: number; progress: any; cancelled_at: Date | null; completed_steps: number; total_steps: number } | null> {
   const { rows } = await dbQuery<any>(
-    `UPDATE jobs SET status = 'running', locked_at = now(), started_at = coalesce(started_at, now()),
-                     attempts = attempts + 1
+    `UPDATE jobs SET status = 'running', locked_at = now(), started_at = coalesce(started_at, now()), attempts = attempts + 1
      WHERE id = (
        SELECT id FROM jobs
        WHERE status = 'queued' AND run_at <= now()
@@ -56,23 +59,23 @@ async function claimJob(): Promise<{ id: string; type: string; org_id: string | 
        LIMIT 1
        FOR UPDATE SKIP LOCKED
      )
-     RETURNING id, type, org_id, payload, attempts`,
+     RETURNING id, type, org_id, payload, attempts, progress, cancelled_at, completed_steps, total_steps`,
   );
   return rows[0] ?? null;
 }
 
-async function completeJob(id: string) {
-  await dbQuery(`UPDATE jobs SET status = 'done', finished_at = now(), error = NULL WHERE id = $1`, [id]);
+export async function completeJob(id: string) {
+  await dbQuery(`UPDATE jobs SET status = 'done', finished_at = now(), error = NULL, progress = '{"step": 100, "message": "completed"}'::jsonb, total_steps = completed_steps WHERE id = $1`, [id]);
 }
 
 async function failJob(id: string, attempts: number, maxAttempts: number, error: string) {
   if (attempts >= maxAttempts) {
-    await dbQuery(`UPDATE jobs SET status = 'failed', finished_at = now(), error = $2 WHERE id = $1`, [id, error.slice(0, 2000)]);
+    await dbQuery(`UPDATE jobs SET status = 'failed', finished_at = now(), error = $2, progress = '{"step": 0, "message": "failed after max attempts"}'::jsonb WHERE id = $1`, [id, error.slice(0, 2000)]);
     return;
   }
   const delaySeconds = Math.min(60 * 2 ** (attempts - 1), 900);
   await dbQuery(
-    `UPDATE jobs SET status = 'queued', error = $2, run_at = now() + ($3 || ' seconds')::interval WHERE id = $1`,
+    `UPDATE jobs SET status = 'queued', error = $2, run_at = now() + ($3 || ' seconds')::interval, progress = '{"step": 0, "message": "retrying"}'::jsonb, cancelled_at = NULL WHERE id = $1`,
     [id, error.slice(0, 2000), String(delaySeconds)],
   );
 }
@@ -84,12 +87,25 @@ async function tick() {
     for (let processed = 0; processed < 5; processed += 1) {
       const job = await claimJob();
       if (!job) break;
+      // Check for cancellation
+      if (job.cancelled_at) {
+        await dbQuery(`UPDATE jobs SET status = 'done', finished_at = now() WHERE id = $1`, [job.id]);
+        continue;
+      }
       const handler = handlers.get(job.type);
       if (!handler) {
         await failJob(job.id, 99, 1, `No handler registered for job type ${job.type}`);
         continue;
       }
+      // Suspended or deleting workspaces stop consuming queued work. The job is
+      // closed without running so the queue drains and data is preserved.
+      if (job.org_id && !(await orgIsActive(job.org_id))) {
+        await dbQuery(`UPDATE jobs SET status = 'done', finished_at = now(), error = 'skipped: workspace unavailable' WHERE id = $1`, [job.id]);
+        continue;
+      }
       try {
+        // Update progress before running
+        await dbQuery(`UPDATE jobs SET progress = '{"step": 1, "message": "running"}'::jsonb WHERE id = $1`, [job.id]);
         await handler(job.payload ?? {}, { id: job.id, orgId: job.org_id, type: job.type });
         await completeJob(job.id);
       } catch (error) {
@@ -104,8 +120,22 @@ async function tick() {
       lastScheduleSweep = now;
       const { runDueSchedules } = await import('./workflows.js');
       await runDueSchedules().catch((error) => logger.warn('schedule sweep failed', { error: (error as Error).message }));
+      const { retryFailedTelegramEvents } = await import('./telegram-center.js');
+      await retryFailedTelegramEvents().catch((error) => logger.warn('telegram retry sweep failed', { error: (error as Error).message }));
       const { purgeExpiredSessions } = await import('./auth.js');
       await purgeExpiredSessions().catch(() => {});
+    }
+    // Browser cleanup: purge expired live sessions and old artifacts every hour.
+    if (now - lastBrowserCleanup > 3_600_000) {
+      lastBrowserCleanup = now;
+      const { cleanupBrowserData } = await import('./browser.js');
+      const result = await cleanupBrowserData().catch((error) => {
+        logger.warn('browser cleanup failed', { error: (error as Error).message });
+        return null;
+      });
+      if (result && (result.removedArtifacts || result.expiredSessions)) {
+        logger.info('browser cleanup finished', result);
+      }
     }
   } catch (error) {
     logger.error('job worker tick failed', { error: (error as Error).message });
@@ -132,11 +162,33 @@ export async function jobStats() {
     `SELECT status, COUNT(*)::int AS count FROM jobs GROUP BY status`,
   );
   const recent = await dbQuery<any>(
-    `SELECT id, type, status, attempts, error, org_id, created_at, finished_at FROM jobs ORDER BY created_at DESC LIMIT 25`,
+    `SELECT id, type, status, attempts, error, org_id, created_at, finished_at, progress, cancelled_at, completed_steps, total_steps FROM jobs ORDER BY created_at DESC LIMIT 25`,
   );
   return { counts: rows, recent: recent.rows };
 }
 
 export function registeredJobTypes(): string[] {
   return [...handlers.keys()];
+}
+
+export async function cancelJob(id: string, orgId: string): Promise<boolean> {
+  const { rowCount } = await dbQuery(
+    `UPDATE jobs SET status = 'done', cancelled_at = now(), finished_at = now() WHERE id = $1 AND org_id = $2`,
+    [id, orgId],
+  );
+  return rowCount > 0;
+}
+
+export async function getJobProgress(id: string): Promise<{ progress: any; status: string; cancelled: boolean } | null> {
+  const { rows } = await dbQuery<{ progress: any; status: string; cancelled_at: Date | null }>(
+    `SELECT progress, status, cancelled_at FROM jobs WHERE id = $1`,
+    [id],
+  );
+  if (!rows.length) return null;
+  const row = rows[0];
+  return {
+    progress: row.progress ?? { step: 0, message: 'queued' },
+    status: row.status,
+    cancelled: row.cancelled_at !== null,
+  };
 }

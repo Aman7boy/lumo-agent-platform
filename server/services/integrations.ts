@@ -4,6 +4,7 @@ import { ApiError } from '../lib/errors.js';
 import { requestJson } from '../lib/http.js';
 import { recordAudit } from '../lib/audit.js';
 import { BRAND } from '../../shared/brand.js';
+import { OAUTH_CONNECTORS } from './oauth-connectors.js';
 
 export interface ConnectorOperation {
   key: string;
@@ -296,6 +297,18 @@ const shopifyConnector: Connector = {
   },
 };
 
+function customRestHeaders(creds: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (creds.auth_header && creds.auth_value) headers[String(creds.auth_header)] = String(creds.auth_value);
+  const authType = String(creds.auth_type ?? 'none');
+  if (authType === 'bearer' && creds.token) headers.authorization = `Bearer ${creds.token}`;
+  if (authType === 'api_key' && creds.api_key) headers[String(creds.api_key_header || 'x-api-key')] = String(creds.api_key);
+  if (authType === 'basic' && creds.username) {
+    headers.authorization = `Basic ${Buffer.from(`${creds.username}:${creds.password ?? ''}`).toString('base64')}`;
+  }
+  return headers;
+}
+
 const customRestConnector: Connector = {
   operations: [
     {
@@ -315,16 +328,14 @@ const customRestConnector: Connector = {
   ],
   async test(creds) {
     const base = requireField(creds, 'base_url');
-    const headers: Record<string, string> = {};
-    if (creds.auth_header && creds.auth_value) headers[creds.auth_header] = creds.auth_value;
+    const headers = customRestHeaders(creds);
     const response = await requestJson(base, { headers, timeoutMs: 15000 });
     if (response.status >= 500) throw ApiError.upstream(`Endpoint returned ${response.status}`);
     return `Endpoint reachable (HTTP ${response.status}).`;
   },
   async execute(creds, _operation, args) {
     const base = requireField(creds, 'base_url').replace(/\/+$/, '');
-    const headers: Record<string, string> = {};
-    if (creds.auth_header && creds.auth_value) headers[creds.auth_header] = creds.auth_value;
+    const headers = customRestHeaders(creds);
     const path = String(args.path ?? '/');
     const url = path.startsWith('http') ? path : `${base}${path.startsWith('/') ? '' : '/'}${path}`;
     const response = await requestJson(url, {
@@ -381,6 +392,12 @@ export const CONNECTORS: Record<string, Connector> = {
   webhook: webhookConnector,
 };
 
+/** Native connector + OAuth connector lookup used by the tool engine. */
+export const INTEGRATION_CONNECTORS: Record<string, Connector> = {
+  ...CONNECTORS,
+  ...OAUTH_CONNECTORS,
+};
+
 /** OAuth integrations need a platform-hosted authorization flow. Until one is
  *  configured they are explicitly reported as unavailable rather than faked. */
 export const OAUTH_INTEGRATIONS = new Set([
@@ -393,34 +410,34 @@ export const OAUTH_INTEGRATIONS = new Set([
 ]);
 
 export async function listCatalog(orgId: string) {
-  const catalog = await dbQuery<any>('SELECT * FROM integrations ORDER BY sort_order, name');
+  const { getCatalog } = await import('./integration-center.js');
+  const catalog = await getCatalog(orgId);
   const credentials = await withTenant({ orgId }, async (q) => {
     const { rows } = await q.query(
       `SELECT c.id, c.integration_id, c.name, c.status, c.metadata, c.last_verified_at, c.last_error, c.created_at
-       FROM integration_credentials c WHERE c.org_id = $1 ORDER BY c.created_at`,
+       FROM integration_credentials c WHERE c.org_id = $1 AND c.revoked_at IS NULL ORDER BY c.created_at`,
       [orgId],
     );
     return rows;
   });
-  return catalog.rows.map((row) => {
-    const connected = credentials.filter((credential: any) => credential.integration_id === row.id);
-    const oauth = OAUTH_INTEGRATIONS.has(row.id);
+  return catalog.map((entry) => {
+    const connected = credentials.filter((credential: any) => credential.integration_id === entry.id);
     return {
-      id: row.id,
-      name: row.name,
-      category: row.category,
-      description: row.description,
-      authType: row.auth_type,
-      configSchema: row.config_schema,
-      docsUrl: row.docs_url,
-      capabilities: row.capabilities,
-      operations: CONNECTORS[row.id]?.operations?.map((op) => ({ key: op.key, name: op.name, description: op.description })) ?? [],
-      supported: Boolean(CONNECTORS[row.id]),
-      unavailableReason: oauth
-        ? 'OAuth 2.0 applications are not configured on this platform. Add the provider OAuth client in platform settings or use a custom REST integration with an access token.'
-        : CONNECTORS[row.id]
-          ? null
-          : 'This connector is catalogued but not implemented yet.',
+      id: entry.id,
+      name: entry.name,
+      category: entry.category,
+      description: entry.description,
+      authType: entry.authType,
+      configSchema: entry.configSchema ?? [],
+      docsUrl: entry.docsUrl,
+      capabilities: entry.capabilities,
+      operations: integrationOperations(entry.id).map((op) => ({ key: op.key, name: op.name, description: op.description })),
+      configured: entry.configured,
+      availability: entry.availability,
+      enabled: entry.enabled,
+      provider: entry.provider,
+      logoUrl: entry.logoUrl,
+      authScheme: entry.authScheme,
       credentials: connected.map((credential: any) => ({
         id: credential.id,
         name: credential.name,
@@ -440,56 +457,14 @@ export async function saveCredentials(
   name: string,
   credentials: Record<string, string>,
 ) {
-  const integration = await dbQuery<any>('SELECT * FROM integrations WHERE id = $1', [integrationId]);
-  const row = integration.rows[0];
-  if (!row) throw ApiError.notFound('Unknown integration');
-  if (OAUTH_INTEGRATIONS.has(integrationId)) {
-    throw ApiError.badRequest(
-      'OAuth 2.0 integrations require a hosted authorization flow that is not configured. Use a custom REST integration instead.',
-    );
-  }
-  const connector = CONNECTORS[integrationId];
-  if (!connector) throw ApiError.badRequest('This integration is not implemented yet');
-
-  for (const field of (row.config_schema ?? []) as any[]) {
-    if (field.required && !credentials[field.key]) {
-      throw ApiError.badRequest(`${field.label ?? field.key} is required`);
-    }
-  }
-
-  return withTenant({ orgId, userId }, async (q) => {
-    const { rows } = await q.query<{ id: string }>(
-      `INSERT INTO integration_credentials (org_id, integration_id, name, credentials_enc, status, metadata, created_by)
-       VALUES ($1, $2, $3, $4, 'unconfigured', $5, $6)
-       ON CONFLICT (org_id, integration_id, name) DO UPDATE
-         SET credentials_enc = EXCLUDED.credentials_enc, status = 'unconfigured', last_error = NULL, updated_at = now()
-       RETURNING id`,
-      [
-        orgId,
-        integrationId,
-        name || 'default',
-        encryptJson(credentials),
-        JSON.stringify({ bot_username: credentials.bot_username ?? null }),
-        userId,
-      ],
-    );
-    const credentialId = rows[0]!.id;
-    await recordAudit(q, {
-      orgId,
-      actorUserId: userId,
-      action: 'integration.credentials_saved',
-      resourceType: 'integration_credential',
-      resourceId: credentialId,
-      metadata: { integrationId },
-    });
-    return { id: credentialId };
-  });
+  const { saveCredentialConnection } = await import('./integration-center.js');
+  return saveCredentialConnection(orgId, userId, integrationId, name, credentials);
 }
 
 export async function loadCredential(orgId: string, credentialId: string) {
   return withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
-      `SELECT id, integration_id, name, credentials_enc, status, metadata
+      `SELECT id, integration_id, name, credentials_enc, status, metadata, mode, provider, token_expires_at
        FROM integration_credentials WHERE id = $1 AND org_id = $2`,
       [credentialId, orgId],
     );
@@ -500,36 +475,8 @@ export async function loadCredential(orgId: string, credentialId: string) {
 }
 
 export async function testCredential(orgId: string, userId: string, credentialId: string) {
-  const credential = await loadCredential(orgId, credentialId);
-  const connector = CONNECTORS[credential.integration_id];
-  if (!connector) throw ApiError.badRequest('This integration is not implemented');
-  try {
-    const message = await connector.test(credential.credentials);
-    await withTenant({ orgId, userId }, async (q) => {
-      await q.query(
-        `UPDATE integration_credentials SET status = 'connected', last_verified_at = now(), last_error = NULL, updated_at = now() WHERE id = $1`,
-        [credentialId],
-      );
-      await ensureIntegrationTool(q, orgId, credential.integration_id, credentialId, credential.name);
-      await recordAudit(q, {
-        orgId,
-        actorUserId: userId,
-        action: 'integration.connected',
-        resourceType: 'integration_credential',
-        resourceId: credentialId,
-      });
-    });
-    return { ok: true, message };
-  } catch (error) {
-    const message = (error as Error).message;
-    await withTenant({ orgId, userId }, async (q) => {
-      await q.query(`UPDATE integration_credentials SET status = 'error', last_error = $2, updated_at = now() WHERE id = $1`, [
-        credentialId,
-        message.slice(0, 500),
-      ]);
-    });
-    return { ok: false, message };
-  }
+  const { testConnection } = await import('./integration-center.js');
+  return testConnection(orgId, userId, credentialId);
 }
 
 /** Creates (or refreshes) the agent tool that exposes a connected integration. */
@@ -573,51 +520,89 @@ async function ensureIntegrationTool(
       `${integrationName} — ${credentialName || 'default'}`,
       `Connected ${integrationName} integration. ${operations.map((op) => `${op.key}: ${op.description}`).join(' ')}`,
       JSON.stringify(schema),
-      JSON.stringify({ credentialId, operations: operations.map((op) => op.key) }),
+      JSON.stringify({ operations: operations.map((op) => op.key), integrationId }),
       integrationId,
     ],
   );
 }
 
 export async function deleteCredential(orgId: string, userId: string, credentialId: string) {
-  const credential = await loadCredential(orgId, credentialId);
-  await withTenant({ orgId, userId }, async (q) => {
-    await q.query('DELETE FROM integration_credentials WHERE id = $1', [credentialId]);
-    await q.query(
-      `DELETE FROM tools WHERE org_id = $1 AND integration_id = $2 AND config->>'credentialId' = $3`,
-      [orgId, credential.integration_id, credentialId],
-    );
-    await recordAudit(q, {
-      orgId,
-      actorUserId: userId,
-      action: 'integration.disconnected',
-      resourceType: 'integration_credential',
-      resourceId: credentialId,
-    });
-  });
+  const { revokeConnection } = await import('./integration-center.js');
+  await revokeConnection(orgId, userId, credentialId);
 }
 
-export async function executeIntegrationOperation(
+export async function executeNativeOperation(
   orgId: string,
   toolConfig: { credentialId: string; operations?: string[] },
   args: Record<string, any>,
+  agentId?: string | null,
 ): Promise<unknown> {
+  // Agent permission is enforced by the Permission Service in the gateway
+  // (agent belongs to workspace + agent_integration_permissions enabled).
+  // This function only runs the connector on the workspace-owned connection
+  // the gateway resolved; it never sees an agent-supplied connection id.
+
   const credential = await loadCredential(orgId, toolConfig.credentialId);
   if (credential.status !== 'connected') {
-    throw ApiError.badRequest(
-      `The ${credential.integration_id} connection is not verified. Re-test it in Tools & Integrations before use.`,
-    );
+    throw new ApiError(409,
+      `The ${credential.integration_id} connection is not connected. Re-test it in the Integration Center or ask a workspace admin to reconnect it.`,
+      'integration_expired', undefined, 'integration_expired');
   }
-  const connector = CONNECTORS[credential.integration_id];
-  if (!connector) throw ApiError.badRequest('This integration is not implemented');
+  const connector = INTEGRATION_CONNECTORS[credential.integration_id];
+  if (!connector) throw ApiError.badRequest('This connection is not implemented');
+  let credentials = credential.credentials;
+  if ((credential as any).mode === 'oauth2' && credential.integration_id) {
+    const { ensureFreshCredentials } = await import('./integration-center.js');
+    credentials = await ensureFreshCredentials(orgId, {
+      id: credential.id,
+      integration_id: credential.integration_id,
+      credentials,
+      token_expires_at: (credential as any).token_expires_at ?? null,
+    });
+  }
   const operation = args.operation ?? toolConfig.operations?.[0] ?? connector.operations[0]?.key;
   const operationArgs = args.arguments && typeof args.arguments === 'object' ? args.arguments : args;
   if (!connector.operations.some((op) => op.key === operation)) {
     throw ApiError.badRequest(`Unsupported operation ${operation} for ${credential.integration_id}`);
   }
-  return connector.execute(credential.credentials, operation, operationArgs);
+  const result = await connector.execute(credentials, operation, operationArgs);
+  await withTenant({ orgId }, async (q) => {
+    await q.query(
+      `UPDATE integration_credentials SET last_used_at = now(), last_synced_at = now(), updated_at = now() WHERE id = $1`,
+      [toolConfig.credentialId],
+    );
+  });
+  return result;
+}
+
+export async function executeIntegrationOperation(
+  orgId: string,
+  toolConfig: { credentialId?: string; integrationId?: string; operations?: string[]; provider?: string; toolSlug?: string; actionId?: string; version?: string },
+  args: Record<string, any>,
+  agentId?: string | null,
+): Promise<unknown> {
+  try {
+    const { executeViaGateway } = await import('./integration-gateway.js');
+    const result = await executeViaGateway({
+      workspaceId: orgId,
+      agentId: agentId ?? null,
+      credentialId: toolConfig.credentialId,
+      integrationId: toolConfig.integrationId,
+      toolSlug: toolConfig.toolSlug,
+      operation: typeof args?.operation === 'string' ? args.operation : undefined,
+      actionId: toolConfig.actionId,
+      args,
+      meta: { version: toolConfig.version },
+    });
+    if (result.ok === false) throw ApiError.upstream(result.error ?? 'Integration execution failed');
+    return result.data ?? result;
+  } catch (error) {
+    // ApiError is the intended, user-safe error. Do not wrap it again.
+    if (error instanceof ApiError) throw error;
+    throw error;
+  }
 }
 
 export function integrationOperations(integrationId: string): ConnectorOperation[] {
-  return CONNECTORS[integrationId]?.operations ?? [];
+  return INTEGRATION_CONNECTORS[integrationId]?.operations ?? [];
 }

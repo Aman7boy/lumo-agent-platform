@@ -6,6 +6,8 @@ import { assertSafeUrl } from '../lib/ssrf.js';
 import { recordAudit } from '../lib/audit.js';
 import { recordUsage } from './usage.js';
 import { logger } from '../lib/logger.js';
+import { tryResolveRuntimeProvider } from './configuration.js';
+import { processAudioWithProvider, transcribeWithProvider } from './configuration-adapters.js';
 
 export type SttKind = 'openai' | 'deepgram' | 'google' | 'assemblyai' | 'custom';
 
@@ -318,20 +320,194 @@ export async function testSttProvider(orgId: string, userId: string, providerId:
   }
 }
 
+export const CONFIGURED_STT_PROVIDER = '__configured__';
+
+/**
+ * Resolves the STT provider for a workspace: default active, tested universal
+ * provider first, then the legacy stt_providers table.
+ */
+export async function resolveSttProvider(orgId: string): Promise<{ id: string; name: string; kind: string } | null> {
+  const universal = await tryResolveRuntimeProvider(orgId, 'stt');
+  if (universal) return { id: CONFIGURED_STT_PROVIDER, name: universal.name, kind: `configured:${universal.adapter}` };
+  return withTenant({ orgId }, async (q) => {
+    const { rows } = await q.query<{ id: string; name: string; kind: string }>(
+      'SELECT id, name, kind FROM stt_providers WHERE org_id = $1 AND is_enabled = true ORDER BY created_at LIMIT 1',
+      [orgId],
+    );
+    return rows[0] ?? null;
+  });
+}
+
+/* --------------------------- Voice processing limits ------------------------ */
+
+export interface VoiceProcessingLimits {
+  configured: boolean;
+  providerId: string | null;
+  providerName: string | null;
+  maxAudioMb: number;
+  maxAudioBytes: number;
+  maxDurationSeconds: number;
+  retries: number;
+  inputFormat: string;
+  transcriptionLanguage: string | null;
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(Math.max(num, min), max);
+}
+
+/**
+ * Effective voice limits for an organization. The configured, tested and active
+ * voice_processing provider sets the limits; the safe hard ceiling (25 MB, 300 s)
+ * can never be exceeded.
+ */
+export async function resolveVoiceProcessingLimits(orgId: string): Promise<VoiceProcessingLimits> {
+  const runtime = await tryResolveRuntimeProvider(orgId, 'voice_processing');
+  const maxAudioMb = clampNumber(runtime?.config.maxAudioMb, 1, 25, 25);
+  const maxDurationSeconds = clampNumber(runtime?.config.maxDurationSeconds, 5, 300, 300);
+  const retries = Math.round(clampNumber(runtime?.config.retries, 0, 5, 0));
+  const inputFormat = String(runtime?.config.inputFormat || 'auto').toLowerCase();
+  const transcriptionLanguage = runtime?.config.transcriptionLanguage ? String(runtime.config.transcriptionLanguage).trim() : null;
+  return {
+    configured: Boolean(runtime),
+    providerId: runtime?.id ?? null,
+    providerName: runtime?.name ?? null,
+    maxAudioMb,
+    maxAudioBytes: Math.round(maxAudioMb * 1024 * 1024),
+    maxDurationSeconds,
+    retries: runtime ? retries : 0,
+    inputFormat: runtime ? inputFormat : 'auto',
+    transcriptionLanguage,
+  };
+}
+
+function audioFormatAccepted(mimeType: string, inputFormat: string): boolean {
+  if (!inputFormat || inputFormat === 'auto') return true;
+  const mime = mimeType.toLowerCase();
+  const format = inputFormat.toLowerCase();
+  if (format === 'ogg' || format === 'opus') return mime.includes('ogg') || mime.includes('opus');
+  return mime.includes(format);
+}
+
+function detectWavDurationSeconds(buffer: Buffer): number | null {
+  if (buffer.length < 44) return null;
+  if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let offset = 12;
+  let byteRate = 0;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    if (id === 'fmt ' && offset + 8 + 16 <= buffer.length) {
+      byteRate = buffer.readUInt32LE(offset + 16);
+    } else if (id === 'data') {
+      if (byteRate > 0) return Math.min(size, buffer.length - (offset + 8)) / byteRate;
+      return null;
+    }
+    const step = 8 + size + (size % 2);
+    if (step <= 8) return null;
+    offset += step;
+  }
+  return null;
+}
+
+/**
+ * Detect an audio duration from the file itself when possible. Explicit
+ * durationSeconds wins; WAV headers provide duration for other uploads.
+ */
+export function detectAudioDurationSeconds(buffer: Buffer, mimeType: string, durationSeconds?: number): number | null {
+  if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds >= 0) return durationSeconds;
+  if (mimeType.toLowerCase().includes('wav')) return detectWavDurationSeconds(buffer);
+  return null;
+}
+
 export async function transcribeForOrg(
   orgId: string,
   audioBuffer: Buffer,
   mimeType: string,
   providerId: string,
   languageHint?: string,
+  durationSeconds?: number,
 ): Promise<{ text: string; language: string }> {
-  if (!providerId) {
-    throw ApiError.badRequest('No STT provider configured. Add a speech recognition provider in settings.');
+  const limits = await resolveVoiceProcessingLimits(orgId);
+  if (audioBuffer.length > limits.maxAudioBytes) {
+    throw ApiError.badRequest(`Audio is ${(audioBuffer.length / (1024 * 1024)).toFixed(2)} MB and exceeds the configured limit of ${limits.maxAudioMb} MB.`);
   }
-  const runtime = await loadSttRuntime(orgId, providerId);
-  const result = await transcribe(runtime, audioBuffer, mimeType, languageHint);
+  if (!audioFormatAccepted(mimeType, limits.inputFormat)) {
+    throw ApiError.badRequest(`Audio format ${mimeType} is not accepted by the configured voice processing input format (${limits.inputFormat.toUpperCase()}).`);
+  }
+  const duration = detectAudioDurationSeconds(audioBuffer, mimeType, durationSeconds);
+  if (duration !== null && duration > limits.maxDurationSeconds) {
+    throw ApiError.badRequest(`Audio duration of ${duration.toFixed(1)} seconds exceeds the configured limit of ${limits.maxDurationSeconds} seconds.`);
+  }
+  const effectiveLanguage =
+    languageHint && languageHint !== 'auto'
+      ? languageHint
+      : limits.transcriptionLanguage && limits.transcriptionLanguage !== 'auto'
+        ? limits.transcriptionLanguage
+        : languageHint;
+
+  let audio = audioBuffer;
+  let mime = mimeType;
+  let audioProcessor: string | null = null;
+  const processor = await tryResolveRuntimeProvider(orgId, 'audio_processing');
+  if (processor && processor.adapter === 'custom_rest') {
+    const processed = await processAudioWithProvider(processor, { buffer: audio, mimeType: mime });
+    audio = processed.buffer;
+    mime = processed.mimeType;
+    audioProcessor = processed.provider;
+  }
+
+  let providerName = 'legacy';
+  let result: { text: string; language: string };
+  if (providerId === CONFIGURED_STT_PROVIDER || !providerId) {
+    const runtime = await tryResolveRuntimeProvider(orgId, 'stt');
+    if (runtime) {
+      let lastError: unknown = null;
+      let translated: { text: string; language: string } | null = null;
+      for (let attempt = 0; attempt <= limits.retries; attempt += 1) {
+        try {
+          translated = await transcribeWithProvider(runtime, audio, mime, effectiveLanguage);
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (!translated) throw lastError ?? new Error('STT transcription failed');
+      result = { text: translated.text, language: translated.language };
+      providerName = `configured:${runtime.adapter}`;
+    } else if (!providerId) {
+      throw ApiError.badRequest('No STT provider configured. Add a speech recognition provider in Service configuration.');
+    } else {
+      throw ApiError.badRequest('The configured STT provider is not operational. Run its connection test and activate it.');
+    }
+  } else {
+    const runtime = await loadSttRuntime(orgId, providerId);
+    let lastError: unknown = null;
+    let legacyResult: { text: string; language: string } | null = null;
+    for (let attempt = 0; attempt <= limits.retries; attempt += 1) {
+      try {
+        legacyResult = await transcribe(runtime, audio, mime, effectiveLanguage);
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!legacyResult) throw lastError ?? new Error('STT transcription failed');
+    result = legacyResult;
+    providerName = runtime.kind;
+  }
   await withTenant({ orgId }, async (q) => {
-    await recordUsage(q, { orgId, agentId: null, kind: 'stt_minutes' as any, quantity: audioBuffer.length / (16000 * 2), metadata: { provider: runtime.kind, language: result.language } });
+    await recordUsage(q, {
+      orgId,
+      agentId: null,
+      kind: 'stt_minutes' as any,
+      quantity: audioBuffer.length / (16000 * 2),
+      metadata: { provider: providerName, language: result.language, audioProcessor, voiceProcessing: limits.providerId },
+    });
   });
   return result;
 }

@@ -1,13 +1,17 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
-import { asyncHandler } from '../lib/errors.js';
+import { config } from '../config.js';
+import { asyncHandler, ApiError } from '../lib/errors.js';
 import { requireAuth, requireOrg, requirePermission } from '../middleware/auth.js';
 import {
   addModel,
   createProvider,
+  createProviderFromCatalog,
   deleteModel,
   deleteProvider,
   discoverModels,
+  listProviderCatalog,
   listProviderModels,
   listProviders,
   testProvider,
@@ -24,7 +28,9 @@ import {
   testVoiceProvider,
   updateVoiceProvider,
   voiceProviderOptions,
+  voiceStatus,
 } from '../services/voice.js';
+import { resolveSttProvider, transcribeForOrg } from '../services/stt.js';
 
 export const providersRouter = Router();
 providersRouter.use(requireAuth, requireOrg);
@@ -43,6 +49,7 @@ const providerSchema = z.object({
         modelId: z.string().min(1).max(200),
         displayName: z.string().max(200).optional(),
         contextWindow: z.number().int().positive().optional(),
+        capabilities: z.array(z.string()).optional(),
       }),
     )
     .optional(),
@@ -56,12 +63,42 @@ providersRouter.get(
   }),
 );
 
+providersRouter.get(
+  '/catalog',
+  requirePermission('provider.read'),
+  asyncHandler(async (req, res) => {
+    res.json({ catalog: await listProviderCatalog(req.auth.orgId!) });
+  }),
+);
+
 providersRouter.post(
   '/',
   requirePermission('provider.write'),
   asyncHandler(async (req, res) => {
     const input = providerSchema.parse(req.body);
     const result = await createProvider({ orgId: req.auth.orgId!, userId: req.auth.user!.id }, input);
+    res.status(201).json(result);
+  }),
+);
+
+providersRouter.post(
+  '/catalog/:catalogId',
+  requirePermission('provider.write'),
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({
+        name: z.string().min(2).max(120).optional(),
+        apiKey: z.string().max(4000).nullable().optional(),
+        baseUrl: z.string().url().max(500).nullable().optional(),
+        extraHeaders: z.record(z.string(), z.string()).optional(),
+        models: z.array(z.string().max(300)).optional(),
+      })
+      .parse(req.body ?? {});
+    const result = await createProviderFromCatalog(
+      { orgId: req.auth.orgId!, userId: req.auth.user!.id },
+      req.params.catalogId,
+      input,
+    );
     res.status(201).json(result);
   }),
 );
@@ -233,6 +270,50 @@ voiceRouter.delete(
   asyncHandler(async (req, res) => {
     await deleteVoiceModel(req.auth.orgId!, req.params.id, req.params.voiceId);
     res.json({ voices: await listVoiceModels(req.auth.orgId!, req.params.id) });
+  }),
+);
+
+const audioUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxUploadBytes } });
+
+voiceRouter.get(
+  '/status',
+  requirePermission('voice.read'),
+  asyncHandler(async (req, res) => {
+    res.json(await voiceStatus(req.auth.orgId!));
+  }),
+);
+
+/** Transcribe audio with the workspace's default operational STT provider. */
+voiceRouter.post(
+  '/stt/transcribe',
+  requirePermission('voice.write'),
+  audioUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    let audio: Buffer | null = req.file?.buffer ?? null;
+    let mimeType = req.file?.mimetype ?? 'audio/wav';
+    if (!audio && typeof req.body?.audioBase64 === 'string') {
+      audio = Buffer.from(req.body.audioBase64, 'base64');
+      mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/wav';
+    }
+    if (!audio?.length) {
+      res.status(400).json({ error: { code: 'bad_request', message: 'Upload an audio file in the file field or send audioBase64' } });
+      return;
+    }
+    const resolved = await resolveSttProvider(req.auth.orgId!);
+    if (!resolved) {
+      res.status(400).json({ error: { code: 'no_stt_provider', message: 'No operational STT provider is configured in this workspace.' } });
+      return;
+    }
+    const language = typeof req.body?.language === 'string' ? req.body.language : undefined;
+    let durationSeconds: number | undefined;
+    if (req.body?.durationSeconds !== undefined && req.body.durationSeconds !== null && req.body.durationSeconds !== '') {
+      durationSeconds = Number(req.body.durationSeconds);
+      if (!Number.isFinite(durationSeconds) || durationSeconds < 0) {
+        throw ApiError.badRequest('durationSeconds must be a non-negative number.');
+      }
+    }
+    const result = await transcribeForOrg(req.auth.orgId!, audio, mimeType, resolved.id, language, durationSeconds);
+    res.json({ ...result, provider: resolved.name });
   }),
 );
 

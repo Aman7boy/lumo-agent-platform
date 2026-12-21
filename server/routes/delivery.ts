@@ -272,14 +272,15 @@ deliveryRouter.post(
   asyncHandler(async (req, res) => {
     const input = z
       .object({
-        phoneNumberId: z.string().min(3).max(80),
+        phoneNumberId: z.string().min(3).max(80).optional(),
         wabaId: z.string().max(80).optional(),
-        accessToken: z.string().min(10).max(4000),
-        appSecret: z.string().min(10).max(400),
+        accessToken: z.string().min(10).max(4000).optional(),
+        appSecret: z.string().min(10).max(400).optional(),
         verifyToken: z.string().min(3).max(200).optional(),
         graphVersion: z.string().max(20).optional(),
+        useConfiguredProvider: z.boolean().optional(),
       })
-      .parse(req.body);
+      .parse(req.body ?? {});
     res.status(201).json(await connectWhatsAppChannel(req.auth.orgId!, req.auth.user!.id, req.params.id, input));
   }),
 );
@@ -288,7 +289,9 @@ deliveryRouter.post(
   '/deployments/:id/channels/telegram',
   requirePermission('deployment.write'),
   asyncHandler(async (req, res) => {
-    const input = z.object({ botToken: z.string().min(10).max(200) }).parse(req.body);
+    const input = z
+      .object({ botToken: z.string().min(10).max(200).optional(), useConfiguredProvider: z.boolean().optional() })
+      .parse(req.body ?? {});
     res.status(201).json(await connectTelegramChannel(req.auth.orgId!, req.auth.user!.id, req.params.id, input.botToken));
   }),
 );

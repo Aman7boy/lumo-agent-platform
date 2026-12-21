@@ -48,7 +48,7 @@ export async function listTools(orgId: string) {
       category: row.category,
       kind: row.kind,
       schema: row.schema,
-      config: row.kind === 'http' ? { ...row.config, headers: undefined } : row.kind === 'integration' ? { credentialId: row.config?.credentialId } : {},
+      config: row.kind === 'http' ? { ...row.config, headers: undefined } : row.kind === 'integration' ? { provider: row.config?.provider, toolkit: row.config?.toolkit, toolSlug: row.config?.toolSlug, risk: row.config?.risk, integrationId: row.config?.integrationId ?? row.integration_id, operations: row.config?.operations, actionId: row.config?.actionId, outputSchema: row.config?.outputSchema } : {},
       requiresApproval: row.requires_approval,
       isSystem: row.is_system,
       isEnabled: row.is_enabled,
@@ -130,7 +130,7 @@ export async function updateTool(orgId: string, userId: string, toolId: string, 
     const { rows } = await q.query<any>('SELECT * FROM tools WHERE id = $1 AND org_id = $2', [toolId, orgId]);
     const existing = rows[0];
     if (!existing) throw ApiError.notFound('Tool not found');
-    if (existing.is_system) throw ApiError.forbidden('Platform tools cannot be edited');
+    if (existing.is_system) throw ApiError.forbidden('Platform tools cannot be edited.', 'system_tool_readonly');
 
     if (input.url) await validateHttpConfig({ url: input.url, method: input.method });
     const config = {
@@ -170,7 +170,7 @@ export async function deleteTool(orgId: string, userId: string, toolId: string) 
       orgId,
     ]);
     if (!rows.length) throw ApiError.notFound('Tool not found');
-    if (rows[0]!.is_system) throw ApiError.forbidden('Platform tools cannot be deleted');
+    if (rows[0]!.is_system) throw ApiError.forbidden('Platform tools cannot be deleted.', 'system_tool_readonly');
     await q.query('DELETE FROM tools WHERE id = $1', [toolId]);
     await recordAudit(q, { orgId, actorUserId: userId, action: 'tool.deleted', resourceType: 'tool', resourceId: toolId });
   });
@@ -181,7 +181,7 @@ export async function testHttpTool(orgId: string, toolId: string, sampleArgs: Re
     const { rows } = await q.query<any>('SELECT * FROM tools WHERE id = $1 AND (org_id = $2 OR org_id IS NULL)', [toolId, orgId]);
     const tool = rows[0];
     if (!tool) throw ApiError.notFound('Tool not found');
-    if (tool.kind !== 'http') throw ApiError.badRequest('Only custom HTTP tools can be tested this way');
+    if (tool.kind === 'integration') throw ApiError.badRequest('Integration tools cannot be tested this way');
     const { executeTool } = await import('./tool-engine.js');
     const result = await executeTool(
       {
@@ -189,7 +189,7 @@ export async function testHttpTool(orgId: string, toolId: string, sampleArgs: Re
         key: tool.key,
         name: tool.name,
         description: tool.description,
-        kind: 'http',
+        kind: tool.kind === 'builtin' ? 'builtin' : 'http',
         schema: tool.schema,
         config: tool.config,
         requiresApproval: false,

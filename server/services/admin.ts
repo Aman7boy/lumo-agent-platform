@@ -4,6 +4,7 @@ import { recordAudit } from '../lib/audit.js';
 import { storage } from '../lib/storage.js';
 import { jobStats, registeredJobTypes } from './jobs.js';
 import { getPlatformSettings, setPlatformSetting } from './auth.js';
+import { isPlatformOwner, invalidateSecurityPolicyCache, recordSecurityEvent } from './security.js';
 import { brandName } from '../../shared/brand.js';
 
 export async function platformStats() {
@@ -95,7 +96,8 @@ export async function listPlatformUsers(search?: string) {
       where = 'WHERE u.email ILIKE $1 OR u.name ILIKE $1';
     }
     const { rows } = await q.query(
-      `SELECT u.id, u.email, u.name, u.status, u.is_platform_admin, u.created_at, u.last_login_at,
+      `SELECT u.id, u.email, u.name, u.status, u.is_platform_admin, u.is_platform_owner,
+              u.email_verified_at, u.mfa_enabled, u.locked_until, u.created_at, u.last_login_at,
               (SELECT COUNT(*)::int FROM organization_members m WHERE m.user_id = u.id) AS workspaces
        FROM users u ${where} ORDER BY u.created_at DESC LIMIT 100`,
       params,
@@ -122,7 +124,14 @@ export async function setUserStatus(userId: string, adminUserId: string, status:
 
 export async function setUserPlatformAdmin(userId: string, adminUserId: string, isAdmin: boolean) {
   if (userId === adminUserId && !isAdmin) throw ApiError.badRequest('You cannot remove your own platform access');
+  // Only the platform owner may create or revoke platform administrators.
+  if (!(await isPlatformOwner(adminUserId))) {
+    throw ApiError.forbidden('Only the platform owner can change platform administrator access.', 'platform_owner_required');
+  }
   await withPlatform(async (q) => {
+    const target = await q.query<{ is_platform_owner: boolean }>('SELECT is_platform_owner FROM users WHERE id = $1', [userId]);
+    if (!target.rows.length) throw ApiError.notFound('User not found');
+    if (target.rows[0]!.is_platform_owner) throw ApiError.forbidden('The platform owner account cannot be demoted.', 'platform_owner_immutable');
     await q.query('UPDATE users SET is_platform_admin = $2, updated_at = now() WHERE id = $1', [userId, isAdmin]);
     await recordAudit(q, {
       orgId: null,
@@ -131,6 +140,10 @@ export async function setUserPlatformAdmin(userId: string, adminUserId: string, 
       resourceType: 'user',
       resourceId: userId,
     });
+    await q.query(
+      `INSERT INTO security_events (user_id, type, severity, metadata) VALUES ($1, $2, 'critical', $3)`,
+      [userId, isAdmin ? 'platform.admin_granted' : 'platform.admin_revoked', JSON.stringify({ actorUserId: adminUserId })],
+    );
   });
 }
 
@@ -240,7 +253,10 @@ export async function systemHealth() {
   };
 }
 
-export async function updatePlatformSettings(adminUserId: string, input: { general?: Record<string, any>; billing?: Record<string, any> }) {
+export async function updatePlatformSettings(
+  adminUserId: string,
+  input: { general?: Record<string, any>; billing?: Record<string, any>; security?: Record<string, any> },
+) {
   if (input.general) {
     const current = await getPlatformSettings();
     // Written field by field so a platform settings save can only ever touch the
@@ -260,6 +276,16 @@ export async function updatePlatformSettings(adminUserId: string, input: { gener
       configured: false,
       ...input.billing,
     });
+  }
+  if (input.security) {
+    const current = await getPlatformSettings();
+    await setPlatformSetting('security', {
+      requireEmailVerification:
+        input.security.requireEmailVerification === undefined
+          ? current.security.requireEmailVerification
+          : Boolean(input.security.requireEmailVerification),
+    });
+    invalidateSecurityPolicyCache();
   }
   await withPlatform(async (q) => {
     await recordAudit(q, { orgId: null, actorUserId: adminUserId, action: 'platform.settings_updated', metadata: input });

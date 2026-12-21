@@ -3,10 +3,14 @@ import { z } from 'zod';
 import { asyncHandler } from '../lib/errors.js';
 import { requireAuth, requireOrg, requirePermission } from '../middleware/auth.js';
 import {
+  cancelExecution,
   createWorkflow,
+  decideWorkflowApproval,
   deleteWorkflow,
+  getExecutionDetail,
   getWorkflow,
   listExecutions,
+  listWorkflowApprovals,
   listWorkflows,
   queueWorkflowRun,
   retryExecution,
@@ -17,7 +21,7 @@ export const workflowsRouter = Router();
 workflowsRouter.use(requireAuth, requireOrg);
 
 const stepSchema = z.object({
-  type: z.enum(['agent', 'tool', 'condition', 'delay', 'notify', 'http']),
+  type: z.enum(['agent', 'tool', 'condition', 'delay', 'notify', 'http', 'browser']),
   name: z.string().min(1).max(120),
   config: z.record(z.string(), z.any()).default({}),
 });
@@ -78,6 +82,51 @@ workflowsRouter.post(
 );
 
 workflowsRouter.get(
+  '/executions/:id',
+  requirePermission('workflow.read'),
+  asyncHandler(async (req, res) => {
+    res.json({ execution: await getExecutionDetail(req.auth.orgId!, req.params.id) });
+  }),
+);
+
+workflowsRouter.post(
+  '/executions/:id/cancel',
+  requirePermission('workflow.run'),
+  asyncHandler(async (req, res) => {
+    res.json(await cancelExecution(req.auth.orgId!, req.auth.user!.id, req.params.id));
+  }),
+);
+
+workflowsRouter.get(
+  '/approvals',
+  requirePermission('workflow.read'),
+  asyncHandler(async (req, res) => {
+    res.json({
+      approvals: await listWorkflowApprovals(
+        req.auth.orgId!,
+        typeof req.query.status === 'string' ? req.query.status : undefined,
+      ),
+    });
+  }),
+);
+
+workflowsRouter.post(
+  '/approvals/:id/approve',
+  requirePermission('tool.approve'),
+  asyncHandler(async (req, res) => {
+    res.json(await decideWorkflowApproval(req.auth.orgId!, req.auth.user!.id, req.params.id, true));
+  }),
+);
+
+workflowsRouter.post(
+  '/approvals/:id/reject',
+  requirePermission('tool.approve'),
+  asyncHandler(async (req, res) => {
+    res.json(await decideWorkflowApproval(req.auth.orgId!, req.auth.user!.id, req.params.id, false));
+  }),
+);
+
+workflowsRouter.get(
   '/:id',
   requirePermission('workflow.read'),
   asyncHandler(async (req, res) => {
@@ -109,7 +158,9 @@ workflowsRouter.post(
   requirePermission('workflow.run'),
   asyncHandler(async (req, res) => {
     const input = z.object({ input: z.record(z.string(), z.any()).optional() }).parse(req.body ?? {});
-    const jobId = await queueWorkflowRun(req.auth.orgId!, req.params.id, 'manual', input.input ?? {});
+    const jobId = await queueWorkflowRun(req.auth.orgId!, req.params.id, 'manual', input.input ?? {}, {
+      userId: req.auth.user?.id ?? null,
+    });
     res.status(202).json({ queued: true, jobId });
   }),
 );

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#080B09" />
+    <meta name="theme-color" content="#ffffff" />
     <title>Lumo — One Platform. Unlimited AI Agents.</title>
     <meta
       name="description"
@@ -23,6 +23,21 @@
       content="Build, connect, and deploy intelligent AI agents for your personal life and business. Bring your own AI provider, voice provider and tools."
     />
     <meta name="application-name" content="Lumo" />
+    <script>
+      try {
+        var t = localStorage.getItem('lumo-theme');
+        if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.classList.add('dark');
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#0a0a0a');
+        }
+      } catch (e) {}
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap"
+      rel="stylesheet"
+    />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/favicon.svg" />
   </head>

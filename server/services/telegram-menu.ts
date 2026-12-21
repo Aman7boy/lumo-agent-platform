@@ -7,7 +7,8 @@ import { BRAND } from '../../shared/brand.js';
 import { runAgentTurn } from './chat.js';
 import { resolveExternalConversation } from './conversations.js';
 import { queueTelegramAttachment } from './ocr/index.js';
-import { transcribeForOrg, validateAudioFormat, MAX_AUDIO_SIZE, MAX_AUDIO_DURATION } from './stt.js';
+import { availableOcrLanguages } from './ocr/engine.js';
+import { transcribeForOrg, validateAudioFormat, resolveVoiceProcessingLimits } from './stt.js';
 
 export interface TelegramBotContext {
   deploymentId: string;
@@ -37,6 +38,10 @@ export const MENU_ITEMS = [
 
 export type MenuAction = (typeof MENU_ITEMS)[number]['id'];
 
+function telegramApiBase(): string {
+  return (process.env.TELEGRAM_API_BASE ?? 'https://api.telegram.org').replace(/\/+$/, '');
+}
+
 /** Send a message to Telegram with an inline keyboard. */
 export async function sendTelegramMenu(
   token: string,
@@ -44,7 +49,7 @@ export async function sendTelegramMenu(
   text: string,
   keyboard: { text: string; callback_data: string }[][],
 ): Promise<void> {
-  await requestJson(`https://api.telegram.org/bot${token}/sendMessage`, {
+  await requestJson(`${telegramApiBase()}/bot${token}/sendMessage`, {
     method: 'POST',
     body: {
       chat_id: chatId,
@@ -58,7 +63,7 @@ export async function sendTelegramMenu(
 
 /** Send a plain text message to Telegram. */
 export async function sendTelegramText(token: string, chatId: string, text: string): Promise<void> {
-  await requestJson(`https://api.telegram.org/bot${token}/sendMessage`, {
+  await requestJson(`${telegramApiBase()}/bot${token}/sendMessage`, {
     method: 'POST',
     body: { chat_id: chatId, text: text.slice(0, 4000) },
     timeoutMs: 20000,
@@ -67,7 +72,7 @@ export async function sendTelegramText(token: string, chatId: string, text: stri
 
 /** Answer a callback query (acknowledge button press). */
 export async function answerCallbackQuery(token: string, callbackQueryId: string, text?: string): Promise<void> {
-  await requestJson(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+  await requestJson(`${telegramApiBase()}/bot${token}/answerCallbackQuery`, {
     method: 'POST',
     body: { callback_query_id: callbackQueryId, text: text ?? '' },
     timeoutMs: 10000,
@@ -200,14 +205,9 @@ export async function handleMenuCallback(ctx: TelegramBotContext, action: string
     case 'voice':
       // Check if STT provider is configured for this org
       try {
-        const providers = await withTenant({ orgId: ctx.orgId }, async (q) => {
-          const { rows } = await q.query(
-            `SELECT id, name, kind, is_enabled FROM stt_providers WHERE org_id = $1 AND is_enabled = true ORDER BY created_at`,
-            [ctx.orgId],
-          );
-          return rows;
-        });
-        if (!providers.length) {
+        const { resolveSttProvider } = await import('./stt.js');
+        const configuredProvider = await resolveSttProvider(ctx.orgId);
+        if (!configuredProvider) {
           await sendTelegramText(ctx.botToken, ctx.chatId,
             '🎤 <b>Voice Message</b>\n\nNo STT provider configured.\n\nConfigure a speech recognition provider in organization settings first.\n\nSend /help for guidance, or type a text message instead.');
         } else {
@@ -384,22 +384,34 @@ async function handleOcrAction(ctx: TelegramBotContext, action: string): Promise
       await sendTelegramText(ctx.botToken, ctx.chatId,
         '📄 Send a document (PDF, image) and I will extract the text.');
       break;
-    case 'lang':
+    case 'lang': {
+      // Only languages whose traineddata is installed are offered. Afaan Oromoo
+      // has no Tesseract model, so it is never shown as an OCR language.
+      const installed = availableOcrLanguages();
+      if (!installed.length) {
+        await sendTelegramText(ctx.botToken, ctx.chatId, 'No OCR language model is installed on this server.');
+        break;
+      }
+      const labels: Record<string, string> = { eng: 'English', amh: 'Amharic', tir: 'Tigrinya' };
       await sendTelegramMenu(ctx.botToken, ctx.chatId,
         '🌍 Select OCR language:',
         [
           [{ text: 'Auto Detect', callback_data: 'ocr:lang:auto' }],
-          [{ text: 'English', callback_data: 'ocr:lang:eng' }],
-          [{ text: 'Amharic', callback_data: 'ocr:lang:amh' }],
-          [{ text: 'Afaan Oromoo', callback_data: 'ocr:lang:orm' }],
-          [{ text: 'Tigrinya', callback_data: 'ocr:lang:tir' }],
+          ...installed.map((code) => [{ text: labels[code] ?? code, callback_data: `ocr:lang:${code}` }]),
           [{ text: '🔙 Back', callback_data: 'menu:ocr' }],
         ],
       );
       break;
+    }
     default:
       if (action.startsWith('lang:')) {
         const lang = action.split(':')[1];
+        const installed = availableOcrLanguages();
+        if (lang !== 'auto' && !installed.includes(lang as any)) {
+          await sendTelegramText(ctx.botToken, ctx.chatId,
+            `⚠️ No OCR model is installed for "${lang}". Available: ${installed.join(', ') || 'none'}.`);
+          break;
+        }
         await sendTelegramText(ctx.botToken, ctx.chatId, `Language set to: ${lang}. Send a photo or document to scan.`);
       } else {
         await sendTelegramText(ctx.botToken, ctx.chatId, 'Unknown OCR action.');
@@ -530,15 +542,16 @@ export async function processTextThroughAgent(ctx: TelegramBotContext, text: str
  *  No TTS is used. Voice answers are always text-only. */
 export async function processVoiceMessage(ctx: TelegramBotContext, fileId: string, duration?: number): Promise<void> {
   try {
-    // Validate duration if provided (max 5 minutes)
-    if (duration && duration > MAX_AUDIO_DURATION) {
+    // Effective limits come from the tested, active voice_processing configuration.
+    const limits = await resolveVoiceProcessingLimits(ctx.orgId);
+    if (duration && duration > limits.maxDurationSeconds) {
       await sendTelegramText(ctx.botToken, ctx.chatId,
-        '❌ <b>Audio too long</b>\n\nThe voice message exceeds 5 minutes.\n\nPlease send a shorter recording.');
+        `❌ <b>Audio too long</b>\n\nThe voice message exceeds the configured limit of ${limits.maxDurationSeconds} seconds.\n\nPlease send a shorter recording.`);
       return;
     }
 
     // Step 1: Download the voice file from Telegram
-    const fileInfo = await requestJson(`https://api.telegram.org/bot${ctx.botToken}/getFile`, {
+    const fileInfo = await requestJson(`${telegramApiBase()}/bot${ctx.botToken}/getFile`, {
       method: 'POST',
       body: { file_id: fileId },
       timeoutMs: 15000,
@@ -548,7 +561,7 @@ export async function processVoiceMessage(ctx: TelegramBotContext, fileId: strin
     const filePath = fileInfo.data?.result?.file_path;
     if (!filePath) throw new Error('File path not found');
 
-    const response = await fetch(`https://api.telegram.org/file/bot${ctx.botToken}/${filePath}`);
+    const response = await fetch(`${telegramApiBase()}/file/bot${ctx.botToken}/${filePath}`);
     if (!response.ok) throw new Error('Failed to download voice file');
 
     const arrayBuffer = await response.arrayBuffer();
@@ -562,9 +575,9 @@ export async function processVoiceMessage(ctx: TelegramBotContext, fileId: strin
       return;
     }
 
-    if (audioBuffer.length > MAX_AUDIO_SIZE) {
+    if (audioBuffer.length > limits.maxAudioBytes) {
       await sendTelegramText(ctx.botToken, ctx.chatId,
-        '❌ <b>Audio too large</b>\n\nThe voice message exceeds 25MB. Please send a shorter recording.');
+        `❌ <b>Audio too large</b>\n\nThe voice message exceeds the configured limit of ${limits.maxAudioMb}MB. Please send a shorter recording.`);
       return;
     }
 
@@ -575,29 +588,22 @@ export async function processVoiceMessage(ctx: TelegramBotContext, fileId: strin
       return;
     }
 
-    // Step 4: Check STT provider configuration
-    const providers = await withTenant({ orgId: ctx.orgId }, async (q) => {
-      const { rows } = await q.query(
-        `SELECT id, name, kind, is_enabled FROM stt_providers WHERE org_id = $1 AND is_enabled = true ORDER BY created_at`,
-        [ctx.orgId],
-      );
-      return rows;
-    });
+    // Step 4: Check STT provider configuration (universal provider first, then legacy)
+    const { resolveSttProvider, transcribeForOrg } = await import('./stt.js');
+    const provider = await resolveSttProvider(ctx.orgId);
 
-    if (!providers.length) {
+    if (!provider) {
       await sendTelegramText(ctx.botToken, ctx.chatId,
         '⚠️ <b>No STT provider configured</b>\n\nVoice transcription is not available.\n\nPlease configure a speech recognition provider in your organization settings.\n\nYour voice message has been received but not processed.\n\nYou can:\n- Send a text message instead\n- Configure an STT provider in organization settings\n- Use the menu option "Help & Settings" for guidance');
       return;
     }
 
-    // Step 5: Use the first enabled provider
-    const provider = providers[0];
+    // Step 5: Use the resolved provider
     await sendTelegramText(ctx.botToken, ctx.chatId,
       '🎤 <b>Voice Message Received</b>\n\nProcessing your voice message...\n\nTranscribing your message...');
 
     // Step 6: Transcribe using STT
-    const { transcribeForOrg } = await import('./stt.js');
-    const result = await transcribeForOrg(ctx.orgId, audioBuffer, mimeType, provider.id);
+    const result = await transcribeForOrg(ctx.orgId, audioBuffer, mimeType, provider.id, undefined, duration);
 
     // Step 7: Send the transcription to the agent
     await sendTelegramText(ctx.botToken, ctx.chatId,

@@ -6,6 +6,7 @@ import { logger } from '../lib/logger.js';
 import { formatKnowledgeHits, searchKnowledge } from './retrieval.js';
 import { saveMemory, searchMemory } from './memory.js';
 import { executeIntegrationOperation } from './integrations.js';
+import { assertOrgActive } from './org-status.js';
 import { recordUsage } from './usage.js';
 
 export interface RuntimeTool {
@@ -116,6 +117,57 @@ async function runHttpTool(tool: RuntimeTool, args: Record<string, any>): Promis
 }
 
 export async function runBuiltin(tool: RuntimeTool, ctx: ToolContext, args: Record<string, any>): Promise<unknown> {
+  if (tool.key.startsWith('browser_')) {
+    const { runAgentBrowserAction, scrapeUrls } = await import('./browser.js');
+    const action = tool.key.slice('browser_'.length);
+    if (action === 'scrape_url') {
+      return scrapeUrls(ctx.orgId, String(args.url ?? ''), {
+        maxPages: Number(args.maxPages ?? 1),
+        selector: args.selector ? String(args.selector) : undefined,
+      });
+    }
+    if (action === 'execute_workflow') {
+      const { queueWorkflowRun } = await import('./workflows.js');
+      const jobId = await queueWorkflowRun(ctx.orgId, String(args.workflowId ?? ''), 'agent', (args.input ?? {}) as Record<string, any>);
+      return { queued: true, jobId, message: 'Workflow queued in the background worker. Poll browser_get_execution_status for the real result.' };
+    }
+    if (action === 'get_execution_status' || action === 'get_execution_result') {
+      const { getExecutionDetail } = await import('./workflows.js');
+      const { listArtifacts, listExtractedData } = await import('./browser.js');
+      const executionId = String(args.executionId ?? '');
+      const execution = await getExecutionDetail(ctx.orgId, executionId);
+      if (action === 'get_execution_status') {
+        return {
+          executionId: execution.id,
+          workflowId: execution.workflow_id,
+          status: execution.status,
+          trigger: execution.trigger,
+          error: execution.error,
+          startedAt: execution.started_at,
+          finishedAt: execution.finished_at,
+          currentLog: execution.log ?? [],
+        };
+      }
+      const [artifacts, extracted] = await Promise.all([
+        listArtifacts(ctx.orgId, executionId),
+        listExtractedData(ctx.orgId, executionId),
+      ]);
+      return {
+        executionId: execution.id,
+        status: execution.status,
+        output: execution.output ?? null,
+        log: execution.log ?? [],
+        error: execution.error,
+        artifacts,
+        extracted,
+      };
+    }
+    if (action === 'cancel_execution') {
+      const { cancelExecution } = await import('./workflows.js');
+      return cancelExecution(ctx.orgId, ctx.userId ?? '', String(args.executionId ?? ''));
+    }
+    return runAgentBrowserAction(ctx.orgId, ctx.conversationId, action, args);
+  }
   switch (tool.key) {
     case 'knowledge_search': {
       const hits = await searchKnowledge(ctx.orgId, {
@@ -149,6 +201,125 @@ export async function runBuiltin(tool: RuntimeTool, ctx: ToolContext, args: Reco
       });
       return { memories: hits.map((hit) => ({ key: hit.key, value: hit.value, scope: hit.scope })) };
     }
+    case 'document_search': {
+      const { documentSearchForAgent } = await import('./ocr/index.js');
+      return documentSearchForAgent(ctx.orgId, {
+        query: String(args.query ?? ''),
+        language: args.language ? String(args.language) : undefined,
+        limit: Number(args.limit ?? 10),
+      });
+    }
+    case 'document_get_metadata': {
+      const { getDocument } = await import('./ocr/index.js');
+      const result = await getDocument(ctx.orgId, String(args.documentId ?? ''));
+      return result.document;
+    }
+    case 'document_get_extracted_text': {
+      const { documentTextForAgent } = await import('./ocr/index.js');
+      return documentTextForAgent(ctx.orgId, String(args.documentId ?? ''), Number(args.maxChars ?? 12000));
+    }
+    case 'document_get_page_text': {
+      const { getPage } = await import('./ocr/index.js');
+      return getPage(ctx.orgId, String(args.documentId ?? ''), Number(args.pageNumber ?? 1));
+    }
+    case 'document_classify': {
+      const { getDocument } = await import('./ocr/index.js');
+      const result = await getDocument(ctx.orgId, String(args.documentId ?? ''));
+      return {
+        classification: result.document.classification,
+        label: result.document.classificationLabel,
+        confidence: result.document.classificationConfidence,
+        evidence: result.extractions.find((item) => item.kind === 'classification')?.result ?? null,
+      };
+    }
+    case 'document_extract_fields': {
+      const { documentFieldsForAgent } = await import('./ocr/index.js');
+      const requested = Array.isArray(args.fields) ? args.fields.map(String) : undefined;
+      return documentFieldsForAgent(ctx.orgId, String(args.documentId ?? ''), requested);
+    }
+    case 'document_extract_tables': {
+      const { getDocument } = await import('./ocr/index.js');
+      const result = await getDocument(ctx.orgId, String(args.documentId ?? ''));
+      return { tables: result.tables };
+    }
+    case 'document_summarize': {
+      const { getDocument } = await import('./ocr/index.js');
+      const result = await getDocument(ctx.orgId, String(args.documentId ?? ''));
+      return { summary: result.summary, pages: result.document.pageCount, language: result.document.language };
+    }
+    case 'document_compare': {
+      const { documentCompare } = await import('./ocr/index.js');
+      return documentCompare(ctx.orgId, String(args.documentIdA ?? ''), String(args.documentIdB ?? ''));
+    }
+    case 'document_ask_question': {
+      const { documentAsk } = await import('./ocr/index.js');
+      return documentAsk(ctx.orgId, String(args.documentId ?? ''), String(args.question ?? ''));
+    }
+    case 'document_get_codes': {
+      const { documentCodesForAgent } = await import('./ocr/index.js');
+      return documentCodesForAgent(ctx.orgId, String(args.documentId ?? ''));
+    }
+    case 'qr_decode': {
+      const { documentCodesForAgent } = await import('./ocr/index.js');
+      return documentCodesForAgent(ctx.orgId, String(args.documentId ?? ''), 'qr');
+    }
+    case 'barcode_decode': {
+      const { documentCodesForAgent } = await import('./ocr/index.js');
+      return documentCodesForAgent(ctx.orgId, String(args.documentId ?? ''), 'linear');
+    }
+    case 'document_reprocess': {
+      const { reprocessForAgent } = await import('./ocr/index.js');
+      const languages = Array.isArray(args.languages) ? args.languages.map(String).filter((value): value is any => ['eng', 'amh', 'orm', 'tir'].includes(value)) : undefined;
+      return reprocessForAgent(ctx.orgId, ctx.userId, String(args.documentId ?? ''), languages);
+    }
+    case 'ocr_extract_text': {
+      const { extractText } = await import('./ocr/functions.js');
+      return extractText({
+        orgId: ctx.orgId,
+        documentId: String(args.documentId ?? ''),
+        languages: Array.isArray(args.languages) ? (args.languages.map(String) as any) : undefined,
+        page: args.page ? Number(args.page) : undefined,
+      });
+    }
+    case 'ocr_detect_language': {
+      const { detectLanguageOf } = await import('./ocr/functions.js');
+      return detectLanguageOf({
+        orgId: ctx.orgId,
+        documentId: args.documentId ? String(args.documentId) : undefined,
+        text: args.text ? String(args.text) : undefined,
+      });
+    }
+    case 'ocr_extract_multilingual_text': {
+      const { extractMultilingualText } = await import('./ocr/functions.js');
+      return extractMultilingualText({
+        orgId: ctx.orgId,
+        documentId: String(args.documentId ?? ''),
+        languages: Array.isArray(args.languages) ? (args.languages.map(String) as any) : undefined,
+        compareLanguages: Boolean(args.compareLanguages),
+        maxPages: args.maxPages ? Number(args.maxPages) : undefined,
+      });
+    }
+    case 'ocr_process_image': {
+      const { processImage } = await import('./ocr/functions.js');
+      return processImage({
+        orgId: ctx.orgId,
+        documentId: String(args.documentId ?? ''),
+        languages: Array.isArray(args.languages) ? (args.languages.map(String) as any) : undefined,
+      });
+    }
+    case 'ocr_process_pdf': {
+      const { processPdf } = await import('./ocr/functions.js');
+      return processPdf({
+        orgId: ctx.orgId,
+        documentId: String(args.documentId ?? ''),
+        languages: Array.isArray(args.languages) ? (args.languages.map(String) as any) : undefined,
+        maxPages: args.maxPages ? Number(args.maxPages) : undefined,
+      });
+    }
+    case 'ocr_get_processing_status': {
+      const { getProcessingStatus } = await import('./ocr/functions.js');
+      return getProcessingStatus({ orgId: ctx.orgId, documentId: String(args.documentId ?? '') });
+    }
     case 'current_time': {
       const timezone = typeof args.timezone === 'string' && args.timezone ? args.timezone : 'UTC';
       try {
@@ -174,6 +345,9 @@ export async function executeTool(
   options: { approved?: boolean; continuation?: unknown } = {},
 ): Promise<ToolExecutionResult> {
   const started = Date.now();
+  // A suspended workspace (including one scheduled for deletion) cannot run
+  // tools on any surface: chat, public API, Telegram or workflows.
+  await assertOrgActive(ctx.orgId);
   const validation = validateAgainstSchema(tool.schema, args ?? {});
 
   if (!validation.ok) {
@@ -211,8 +385,8 @@ export async function executeTool(
   const executionId = await withTenant({ orgId: ctx.orgId, userId: ctx.userId }, async (q) => {
     const { rows } = await q.query<{ id: string }>(
       `INSERT INTO tool_executions (org_id, agent_id, tool_id, tool_key, conversation_id, arguments, status,
-                                    requires_approval, continuation)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+                                    requires_approval, continuation, approval_expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $7 = 'pending_approval' THEN now() + interval '24 hours' ELSE NULL END) RETURNING id`,
       [
         ctx.orgId,
         ctx.agentId,
@@ -252,7 +426,7 @@ export async function executeTool(
     } else if (tool.kind === 'http') {
       result = await runHttpTool(tool, validation.value);
     } else if (tool.kind === 'integration') {
-      result = await executeIntegrationOperation(ctx.orgId, tool.config as any, validation.value);
+      result = await executeIntegrationOperation(ctx.orgId, tool.config as any, validation.value, ctx.agentId);
     } else {
       throw ApiError.badRequest('Unsupported tool kind');
     }

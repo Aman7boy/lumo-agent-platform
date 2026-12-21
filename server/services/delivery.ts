@@ -1,16 +1,26 @@
 import crypto from 'node:crypto';
-import { config } from '../config.js';
 import { dbOne, dbQuery, withTenant, type Q } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
 import { recordAudit } from '../lib/audit.js';
 import { encryptSecret, decryptSecret, randomToken, sha256 } from '../lib/crypto.js';
-import { sendEmail, configured as emailConfigured } from '../lib/email.js';
+import { sendEmail, sendEmailForOrg, emailConfiguredForOrg, configured as emailConfigured } from '../lib/email.js';
 import { requestJson } from '../lib/http.js';
 import { logger } from '../lib/logger.js';
+import { publicBaseUrl } from '../lib/base-url.js';
 import { runAgentTurn, resumeAfterApproval, type ChatEvent } from './chat.js';
 import { createConversation, resolveExternalConversation } from './conversations.js';
 import { recordUsage } from './usage.js';
 import { parseWhatsAppWebhook, sendWhatsAppText, verifyWhatsAppCredentials, verifyWhatsAppSignature } from './whatsapp.js';
+import { tryResolveRuntimeProvider } from './configuration.js';
+import {
+  sendTelegramWithProvider,
+  sendWhatsAppWithProvider,
+  telegramBaseUrlFromRuntime,
+  telegramTokenFromRuntime,
+  verifyTelegramWithProvider,
+  verifyWhatsAppWithProvider,
+  whatsAppCredentialsFromRuntime,
+} from './configuration-adapters.js';
 
 export const DELIVERY_CHANNELS = ['link', 'whatsapp', 'telegram', 'widget'] as const;
 export type DeliveryChannel = (typeof DELIVERY_CHANNELS)[number];
@@ -29,7 +39,7 @@ const APPROVAL_TTL_MINUTES = 15;
 const LINK_SESSION_DAYS = 14;
 
 function baseUrl() {
-  return config.appUrl.replace(/\/$/, '');
+  return publicBaseUrl();
 }
 
 function hashPassword(password: string): string {
@@ -777,28 +787,89 @@ export async function connectWhatsAppChannel(
   orgId: string,
   userId: string,
   deploymentId: string,
-  input: { phoneNumberId: string; wabaId?: string; accessToken: string; appSecret: string; verifyToken?: string; graphVersion?: string },
+  input: {
+    phoneNumberId?: string;
+    wabaId?: string;
+    accessToken?: string;
+    appSecret?: string;
+    verifyToken?: string;
+    graphVersion?: string;
+    useConfiguredProvider?: boolean;
+  },
 ) {
-  const credentials = {
-    phoneNumberId: input.phoneNumberId.trim(),
-    wabaId: input.wabaId?.trim() || null,
-    accessToken: input.accessToken.trim(),
-    appSecret: input.appSecret.trim(),
-    verifyToken: input.verifyToken?.trim() || randomToken(24).replace(/[-_]/g, ''),
-  };
-  if (!credentials.phoneNumberId || !credentials.accessToken || !credentials.appSecret) {
-    throw ApiError.badRequest('phoneNumberId, accessToken and appSecret are required');
-  }
-  const verified = await verifyWhatsAppCredentials(credentials);
-  if (!verified.ok) {
-    // Store nothing when Meta rejects the credentials. The dashboard shows the
-    // real provider error instead of a fake "connected" state.
-    throw ApiError.badRequest(`WhatsApp verification failed: ${verified.error}`);
+  const hasInline = Boolean(input.phoneNumberId?.trim() || input.accessToken?.trim() || input.appSecret?.trim());
+  const useConfigured = input.useConfiguredProvider === true || !hasInline;
+  let credentials: { phoneNumberId: string; wabaId: string | null; accessToken: string; appSecret: string; verifyToken: string };
+  let verified: { displayPhoneNumber?: string | null; verifiedName?: string | null };
+  let configuredProvider: { id: string; name: string } | null = null;
+  let channelVerifyTokenGenerated: string | null = null;
+  if (useConfigured) {
+    const runtime = await tryResolveRuntimeProvider(orgId, 'whatsapp');
+    if (!runtime) {
+      throw ApiError.badRequest('No operational WhatsApp provider is configured. Add and test one in Service configuration, or enter WhatsApp credentials.');
+    }
+    const runtimeCredentials = whatsAppCredentialsFromRuntime(runtime);
+    if (runtime.adapter === 'meta_cloud') {
+      try {
+        const result = await verifyWhatsAppWithProvider(runtime);
+        verified = { displayPhoneNumber: result.displayPhoneNumber, verifiedName: result.verifiedName };
+      } catch (error) {
+        throw ApiError.badRequest(`WhatsApp verification failed: ${(error as Error).message}`);
+      }
+    } else {
+      // Custom REST gateways have no standard verification endpoint. The provider
+      // already passed its real connection test before it could become operational.
+      verified = { displayPhoneNumber: null, verifiedName: runtime.name };
+    }
+    let verifyToken = runtimeCredentials.verifyToken;
+    if (!verifyToken) {
+      verifyToken = randomToken(24).replace(/[-_]/g, '');
+      channelVerifyTokenGenerated = verifyToken;
+    }
+    credentials = {
+      phoneNumberId: runtimeCredentials.phoneNumberId || runtime.config.phoneNumberId || '',
+      wabaId: runtimeCredentials.wabaId,
+      accessToken: runtimeCredentials.accessToken,
+      appSecret: runtimeCredentials.appSecret,
+      verifyToken,
+    };
+    configuredProvider = { id: runtime.id, name: runtime.name };
+  } else {
+    credentials = {
+      phoneNumberId: input.phoneNumberId!.trim(),
+      wabaId: input.wabaId?.trim() || null,
+      accessToken: input.accessToken!.trim(),
+      appSecret: input.appSecret!.trim(),
+      verifyToken: input.verifyToken?.trim() || randomToken(24).replace(/[-_]/g, ''),
+    };
+    if (!credentials.phoneNumberId || !credentials.accessToken || !credentials.appSecret) {
+      throw ApiError.badRequest('phoneNumberId, accessToken and appSecret are required');
+    }
+    const checked = await verifyWhatsAppCredentials(credentials);
+    if (!checked.ok) {
+      // Store nothing when Meta rejects the credentials. The dashboard shows the
+      // real provider error instead of a fake "connected" state.
+      throw ApiError.badRequest(`WhatsApp verification failed: ${checked.error}`);
+    }
+    verified = { displayPhoneNumber: checked.displayPhoneNumber, verifiedName: checked.verifiedName };
   }
   return withTenant({ orgId, userId }, async (q) => {
     const deployment = await q.query<any>('SELECT id FROM agent_deployments WHERE id = $1 AND org_id = $2', [deploymentId, orgId]);
     if (!deployment.rows.length) throw ApiError.notFound('Deployment not found');
     const publicKey = randomToken(24).replace(/[-_]/g, '');
+    // Configured provider mode keeps no API token in the channel row unless a
+    // channel-specific webhook verify token had to be generated.
+    const secretEnc = configuredProvider
+      ? channelVerifyTokenGenerated
+        ? encryptSecret(JSON.stringify({ verifyToken: channelVerifyTokenGenerated }))
+        : null
+      : encryptSecret(
+          JSON.stringify({
+            accessToken: credentials.accessToken,
+            appSecret: credentials.appSecret,
+            verifyToken: credentials.verifyToken,
+          }),
+        );
     const { rows } = await q.query<any>(
       `INSERT INTO agent_access_channels
          (org_id, deployment_id, channel, status, public_key, access_mode, secret_enc, config)
@@ -811,19 +882,16 @@ export async function connectWhatsAppChannel(
         orgId,
         deploymentId,
         publicKey,
-        encryptSecret(
-          JSON.stringify({
-            accessToken: credentials.accessToken,
-            appSecret: credentials.appSecret,
-            verifyToken: credentials.verifyToken,
-          }),
-        ),
+        secretEnc,
         JSON.stringify({
           phone_number_id: credentials.phoneNumberId,
           waba_id: credentials.wabaId,
-          display_phone_number: verified.displayPhoneNumber,
-          verified_name: verified.verifiedName,
+          display_phone_number: verified.displayPhoneNumber ?? null,
+          verified_name: verified.verifiedName ?? null,
           graph_version: input.graphVersion ?? 'v21.0',
+          configured_mode: Boolean(configuredProvider),
+          configured_provider_id: configuredProvider?.id ?? null,
+          configured_provider_name: configuredProvider?.name ?? null,
         }),
       ],
     );
@@ -833,7 +901,7 @@ export async function connectWhatsAppChannel(
       action: 'delivery.whatsapp_connected',
       resourceType: 'agent_access_channel',
       resourceId: rows[0]!.id,
-      metadata: { phoneNumberId: credentials.phoneNumberId },
+      metadata: { phoneNumberId: credentials.phoneNumberId, configuredProvider: configuredProvider?.id ?? null },
     });
     const channel = rows[0]!;
     return {
@@ -848,15 +916,35 @@ export async function connectTelegramChannel(
   orgId: string,
   userId: string,
   deploymentId: string,
-  botToken: string,
+  botToken?: string,
 ) {
-  const token = botToken.trim();
-  if (!token) throw ApiError.badRequest('Bot token is required');
-  const me = await requestJson(`https://api.telegram.org/bot${token}/getMe`, { timeoutMs: 15_000 });
-  if (!me.ok || !me.data?.ok) {
-    throw ApiError.badRequest(`Telegram rejected the bot token: ${me.data?.description ?? `HTTP ${me.status}`}`);
+  let token = botToken?.trim() || '';
+  const configuredRuntime = token ? null : await tryResolveRuntimeProvider(orgId, 'telegram');
+  let apiBase = 'https://api.telegram.org';
+  let username: string | undefined;
+  if (configuredRuntime) {
+    if (configuredRuntime.adapter !== 'bot_api') {
+      throw ApiError.badRequest('The configured Telegram provider must use the Telegram Bot API adapter for delivery channels.');
+    }
+    token = telegramTokenFromRuntime(configuredRuntime);
+    if (!token) throw ApiError.badRequest('The configured Telegram provider has no bot token.');
+    apiBase = telegramBaseUrlFromRuntime(configuredRuntime);
+    try {
+      const bot = await verifyTelegramWithProvider(configuredRuntime);
+      username = bot.username ?? undefined;
+    } catch (error) {
+      throw ApiError.badRequest(`Telegram rejected the configured bot: ${(error as Error).message}`);
+    }
+  } else {
+    if (!token) {
+      throw ApiError.badRequest('Bot token is required. Enter a bot token or configure and test a Telegram provider in Service configuration.');
+    }
+    const me = await requestJson(`https://api.telegram.org/bot${token}/getMe`, { timeoutMs: 15_000 });
+    if (!me.ok || !me.data?.ok) {
+      throw ApiError.badRequest(`Telegram rejected the bot token: ${me.data?.description ?? `HTTP ${me.status}`}`);
+    }
+    username = me.data?.result?.username as string | undefined;
   }
-  const username = me.data?.result?.username as string | undefined;
   const webhookSecret = randomToken(24).replace(/[-_]/g, '');
   const result = await withTenant({ orgId, userId }, async (q) => {
     const deployment = await q.query<any>('SELECT id FROM agent_deployments WHERE id = $1 AND org_id = $2', [deploymentId, orgId]);
@@ -874,14 +962,20 @@ export async function connectTelegramChannel(
         orgId,
         deploymentId,
         publicKey,
-        encryptSecret(token),
-        JSON.stringify({ bot_username: username ?? null, webhook_secret: webhookSecret }),
+        configuredRuntime ? null : encryptSecret(token),
+        JSON.stringify({
+          bot_username: username ?? null,
+          webhook_secret: webhookSecret,
+          configured_mode: Boolean(configuredRuntime),
+          configured_provider_id: configuredRuntime?.id ?? null,
+          configured_provider_name: configuredRuntime?.name ?? null,
+        }),
       ],
     );
     return rows[0]!;
   });
   const webhookUrl = `${baseUrl()}/api/public/delivery/telegram/${result.public_key}`;
-  const registration = await requestJson(`https://api.telegram.org/bot${token}/setWebhook`, {
+  const registration = await requestJson(`${apiBase}/bot${token}/setWebhook`, {
     method: 'POST',
     body: { url: webhookUrl, secret_token: webhookSecret, allowed_updates: ['message', 'edited_message'] },
     timeoutMs: 15_000,
@@ -1063,14 +1157,14 @@ export async function requestLinkOtp(channel: ResolvedChannel, email: string) {
       [channel.orgId, channel.id, clean, sha256(`${channel.id}:${code}`)],
     );
   });
-  const delivery = await sendEmail({
+  const delivery = await sendEmailForOrg(channel.orgId, {
     to: clean,
     subject: `Your ${channel.agentName} sign-in code`,
     html: `<p>Your sign-in code is <strong>${code}</strong>.</p><p>It expires in 10 minutes.</p>`,
   });
   return {
     sent: delivery.status === 'sent',
-    emailConfigured,
+    emailConfigured: await emailConfiguredForOrg(channel.orgId),
     reason: delivery.status === 'sent' ? null : (delivery as any).reason ?? 'Email provider is not configured',
     expiresInMinutes: 10,
   };
@@ -1087,7 +1181,7 @@ export async function verifyLinkOtp(channel: ResolvedChannel, email: string, cod
     );
     const otp = rows[0];
     if (!otp) throw ApiError.badRequest('That code has expired. Request a new one.');
-    if (Number(otp.attempts) >= 5) throw ApiError.forbidden('Too many attempts. Request a new code.');
+    if (Number(otp.attempts) >= 5) throw ApiError.forbidden('Too many attempts. Request a new code.', 'otp_too_many_attempts');
     if (otp.code_hash !== sha256(`${channel.id}:${code.trim()}`)) {
       await q.query('UPDATE client_access_otps SET attempts = attempts + 1 WHERE id = $1', [otp.id]);
       throw ApiError.badRequest('That code is not correct');
@@ -1220,7 +1314,7 @@ export async function verifyOnboarding(
     emailVerified,
     // Honest: without a mail provider the invite token is the only proof of
     // possession, so email ownership is not verified.
-    emailVerificationSkipped: !emailConfigured,
+    emailVerificationSkipped: !(await emailConfiguredForOrg(session.org_id)),
   };
 }
 
@@ -1558,7 +1652,30 @@ export async function recordOutboundMessage(input: {
 
 /* ---------------------------- WhatsApp route ---------------------------- */
 
-export function readWhatsAppCredentials(channel: ResolvedChannel) {
+export async function readWhatsAppCredentials(channel: ResolvedChannel) {
+  if (channel.config?.configured_mode) {
+    const runtime = await tryResolveRuntimeProvider(channel.orgId, 'whatsapp');
+    if (!runtime) throw ApiError.badRequest('The configured WhatsApp provider for this channel is not operational.');
+    const runtimeCredentials = whatsAppCredentialsFromRuntime(runtime);
+    let verifyToken = runtimeCredentials.verifyToken;
+    if (!verifyToken && channel.secretEnc) {
+      try {
+        verifyToken = String(JSON.parse(decryptSecret(channel.secretEnc)).verifyToken ?? '');
+      } catch {
+        verifyToken = '';
+      }
+    }
+    if (!runtimeCredentials.phoneNumberId || !runtimeCredentials.accessToken || !runtimeCredentials.appSecret) {
+      throw ApiError.badRequest('The configured WhatsApp provider is incomplete.');
+    }
+    return {
+      phoneNumberId: runtimeCredentials.phoneNumberId,
+      wabaId: runtimeCredentials.wabaId,
+      accessToken: runtimeCredentials.accessToken,
+      appSecret: runtimeCredentials.appSecret,
+      verifyToken,
+    };
+  }
   if (!channel.secretEnc) throw ApiError.badRequest('WhatsApp is not connected for this channel');
   const parsed = JSON.parse(decryptSecret(channel.secretEnc));
   return {
@@ -1578,7 +1695,7 @@ export async function handleWhatsAppWebhook(
 ) {
   const channel = await resolveChannelByKey(publicKey);
   if (!channel || channel.channel !== 'whatsapp') throw ApiError.notFound('Unknown WhatsApp webhook');
-  const credentials = readWhatsAppCredentials(channel);
+  const credentials = await readWhatsAppCredentials(channel);
   const signatureValid = verifyWhatsAppSignature(credentials.appSecret, rawBody, signature);
   const inbound = parseWhatsAppWebhook(payload);
   const eventId = inbound[0]?.eventId ?? `raw:${sha256(typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8')).slice(0, 32)}`;
@@ -1600,7 +1717,7 @@ export async function handleWhatsAppWebhook(
     await withTenant({ orgId: channel.orgId }, async (q) => {
       await q.query(`UPDATE channel_webhook_events SET error = 'invalid_signature' WHERE id = $1`, [event.id]);
     });
-    throw ApiError.forbidden('Invalid WhatsApp webhook signature');
+    throw ApiError.forbidden('Invalid WhatsApp webhook signature.', 'webhook_signature_invalid');
   }
   if (!inbound.length) {
     await withTenant({ orgId: channel.orgId }, async (q) => {
@@ -1634,7 +1751,14 @@ export async function handleWhatsAppWebhook(
         displayName: message.displayName,
       });
       if (result.reply) {
-        const sent = await sendWhatsAppText(credentials, message.from, result.reply);
+        let sent: { ok: boolean; providerMessageId?: string | null; error?: string };
+        if (channel.config?.configured_mode) {
+          const runtime = await tryResolveRuntimeProvider(channel.orgId, 'whatsapp');
+          if (!runtime) throw new Error('The configured WhatsApp provider is not operational');
+          sent = await sendWhatsAppWithProvider(runtime, message.from, result.reply);
+        } else {
+          sent = await sendWhatsAppText(credentials, message.from, result.reply);
+        }
         await recordOutboundMessage({
           channel,
           conversationId: result.conversationId,
@@ -1667,10 +1791,22 @@ export async function handleWhatsAppWebhook(
 export async function handleDeliveryTelegramWebhook(publicKey: string, secret: unknown, update: any) {
   const channel = await resolveChannelByKey(publicKey);
   if (!channel || channel.channel !== 'telegram') throw ApiError.notFound('Unknown Telegram webhook');
-  if (!channel.secretEnc) throw ApiError.badRequest('Telegram bot token is missing');
+  const configuredMode = Boolean(channel.config?.configured_mode);
+  let telegramToken: string;
+  let telegramApiBase = 'https://api.telegram.org';
+  if (configuredMode) {
+    const runtime = await tryResolveRuntimeProvider(channel.orgId, 'telegram');
+    if (!runtime) throw ApiError.badRequest('The configured Telegram provider for this channel is not operational.');
+    telegramToken = telegramTokenFromRuntime(runtime);
+    telegramApiBase = telegramBaseUrlFromRuntime(runtime);
+    if (!telegramToken) throw ApiError.badRequest('The configured Telegram provider has no bot token.');
+  } else {
+    if (!channel.secretEnc) throw ApiError.badRequest('Telegram bot token is missing');
+    telegramToken = decryptSecret(channel.secretEnc);
+  }
   const expected = channel.config.webhook_secret;
   if (typeof secret !== 'string' || !expected || secret !== expected) {
-    throw ApiError.forbidden('Invalid Telegram webhook secret');
+    throw ApiError.forbidden('Invalid Telegram webhook secret.', 'webhook_secret_invalid');
   }
   const usable = channelIsUsable(channel);
   if (!usable.ok) return { ok: true, ignored: usable.reason };
@@ -1703,20 +1839,34 @@ export async function handleDeliveryTelegramWebhook(publicKey: string, secret: u
     displayName: [message.from?.first_name, message.from?.last_name].filter(Boolean).join(' ') || null,
   });
   if (result.reply) {
-    const token = decryptSecret(channel.secretEnc);
-    const response = await requestJson(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      body: { chat_id: String(message.chat?.id ?? externalId), text: result.reply.slice(0, 4000) },
-      timeoutMs: 20_000,
-    });
+    let providerMessageId: string | null = null;
+    let sendError: string | null = null;
+    let sentOk = false;
+    if (configuredMode) {
+      const runtime = await tryResolveRuntimeProvider(channel.orgId, 'telegram');
+      if (!runtime) throw ApiError.badRequest('The configured Telegram provider is not operational');
+      const sent = await sendTelegramWithProvider(runtime, String(message.chat?.id ?? externalId), result.reply);
+      sentOk = sent.ok;
+      providerMessageId = sent.providerMessageId ?? null;
+      sendError = sent.ok ? null : (sent.error ?? 'Telegram send failed');
+    } else {
+      const response = await requestJson(`${telegramApiBase}/bot${telegramToken}/sendMessage`, {
+        method: 'POST',
+        body: { chat_id: String(message.chat?.id ?? externalId), text: result.reply.slice(0, 4000) },
+        timeoutMs: 20_000,
+      });
+      sentOk = Boolean(response.data?.ok);
+      providerMessageId = String(response.data?.result?.message_id ?? '') || null;
+      sendError = sentOk ? null : (response.data?.description ?? `HTTP ${response.status}`);
+    }
     await recordOutboundMessage({
       channel,
       conversationId: result.conversationId,
       identityId: result.identityId,
       body: result.reply,
-      providerMessageId: String(response.data?.result?.message_id ?? '') || null,
-      status: response.data?.ok ? 'sent' : 'failed',
-      error: response.data?.ok ? null : (response.data?.description ?? `HTTP ${response.status}`),
+      providerMessageId,
+      status: sentOk ? 'sent' : 'failed',
+      error: sendError,
     });
   }
   return { ok: result.ok, approvalRequired: result.approvalRequired };

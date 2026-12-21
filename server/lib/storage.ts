@@ -10,8 +10,12 @@ export interface StorageDriver {
   describe(): string;
 }
 
-class LocalStorage implements StorageDriver {
-  private root = config.uploadDir;
+export class LocalStorage implements StorageDriver {
+  private root: string;
+
+  constructor(root: string = config.uploadDir) {
+    this.root = root;
+  }
 
   private resolve(key: string): string {
     const target = path.resolve(this.root, key);
@@ -42,7 +46,7 @@ class LocalStorage implements StorageDriver {
  * Minimal S3-compatible driver (AWS S3, Cloudflare R2, MinIO) with SigV4
  * request signing. Enabled when S3_BUCKET is configured.
  */
-class S3Storage implements StorageDriver {
+export class S3Storage implements StorageDriver {
   constructor(
     private bucket: string,
     private region: string,
@@ -115,6 +119,40 @@ class S3Storage implements StorageDriver {
 }
 
 let driver: StorageDriver | null = null;
+
+/**
+ * Per-organization storage. When the workspace has an active, tested storage
+ * provider it is used; otherwise the server default (env S3 or local disk).
+ */
+export async function storageFor(orgId: string): Promise<StorageDriver> {
+  if (orgId) {
+    try {
+      const { tryResolveRuntimeProvider } = await import('../services/configuration.js');
+      const runtime = await tryResolveRuntimeProvider(orgId, 'storage');
+      if (runtime) {
+        const cfg = runtime.config;
+        if (runtime.adapter === 'local_disk') {
+          const root = path.resolve(config.dataDir);
+          const target = path.resolve(root, String(cfg.localPath || 'uploads'));
+          if (target.startsWith(root)) return new LocalStorage(target);
+        }
+        if (runtime.adapter === 's3' && cfg.bucket && runtime.secrets.secretAccessKey) {
+          return new S3Storage(
+            String(cfg.bucket),
+            String(cfg.region || 'us-east-1'),
+            String(cfg.endpoint || `https://s3.${cfg.region || 'us-east-1'}.amazonaws.com`).replace(/\/+$/, ''),
+            String(cfg.accessKeyId || ''),
+            runtime.secrets.secretAccessKey,
+            cfg.forcePathStyle !== false,
+          );
+        }
+      }
+    } catch {
+      /* fall back to the server default */
+    }
+  }
+  return storage();
+}
 
 export function storage(): StorageDriver {
   if (driver) return driver;

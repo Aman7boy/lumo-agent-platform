@@ -25,7 +25,9 @@ export const DEFAULT_OCR_SETTINGS: OcrSettings = {
   // Automatic scanning is the default: a supported attachment is processed
   // without the user opening a separate scanner menu.
   automaticTelegram: true,
-  languages: ['eng', 'amh', 'orm', 'tir'],
+  // orm is not here on purpose: Tesseract publishes no Oromo model, so it can
+  // never be a real OCR language. It stays a detection-only code.
+  languages: ['eng', 'amh', 'tir'],
   defaultLanguage: null,
   maxFileMb: 25,
   maxPdfPages: 50,

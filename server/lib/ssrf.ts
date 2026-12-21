@@ -37,7 +37,7 @@ export function isBlockedAddress(ip: string): boolean {
  * loopback/private/link-local targets, no metadata endpoints, and DNS answers
  * are checked so a public hostname cannot resolve into the internal network.
  */
-export async function assertSafeUrl(rawUrl: string): Promise<URL> {
+async function validateSafeUrl(rawUrl: string, allowPrivate: boolean): Promise<URL> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -54,7 +54,7 @@ export async function assertSafeUrl(rawUrl: string): Promise<URL> {
   if (BLOCKED_HOSTNAMES.has(hostname) || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
     throw ApiError.badRequest('Requests to internal hosts are not allowed');
   }
-  if (config.allowPrivateNetwork) {
+  if (allowPrivate) {
     // Explicitly enabled for self-hosted model gateways. Cloud metadata
     // endpoints stay blocked regardless.
     return url;
@@ -76,6 +76,19 @@ export async function assertSafeUrl(rawUrl: string): Promise<URL> {
     }
   }
   return url;
+}
+
+/**
+ * SSRF guard that always refuses loopback, private and metadata targets. It
+ * ignores the SSRF_ALLOW_PRIVATE gateway bypass, so callers (browser
+ * navigation) never depend on mutable global config.
+ */
+export async function assertPublicUrl(rawUrl: string): Promise<URL> {
+  return validateSafeUrl(rawUrl, false);
+}
+
+export async function assertSafeUrl(rawUrl: string): Promise<URL> {
+  return validateSafeUrl(rawUrl, config.allowPrivateNetwork);
 }
 
 export interface SafeFetchOptions {

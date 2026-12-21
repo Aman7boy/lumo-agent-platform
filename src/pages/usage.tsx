@@ -51,12 +51,12 @@ const RANGE_TABS = [
 ] as const;
 
 const tooltipStyle = {
-  background: '#FFFFFF',
-  border: '1px solid #E5E5E5',
+  background: 'var(--color-surface)',
+  border: '1px solid var(--color-line)',
   borderRadius: 8,
   fontSize: 12,
-  color: '#111111',
-  boxShadow: '0 4px 16px rgba(0,0,0,0.06)',
+  color: 'var(--color-fg)',
+  boxShadow: 'var(--shadow-pop)',
 };
 
 export default function UsagePage() {
@@ -143,19 +143,19 @@ export default function UsagePage() {
                   <AreaChart data={series} margin={{ top: 4, right: 8, bottom: 0, left: -12 }}>
                     <defs>
                       <linearGradient id="tokensIn" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#111111" stopOpacity={0.22} />
-                        <stop offset="100%" stopColor="#111111" stopOpacity={0} />
+                        <stop offset="0%" stopColor="var(--color-primary)" stopOpacity={0.22} />
+                        <stop offset="100%" stopColor="var(--color-primary)" stopOpacity={0} />
                       </linearGradient>
                       <linearGradient id="tokensOut" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor="#9CA3AF" stopOpacity={0.28} />
                         <stop offset="100%" stopColor="#9CA3AF" stopOpacity={0} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 4" stroke="#E5E5E5" vertical={false} />
-                    <XAxis dataKey="day" tick={{ fontSize: 10, fill: '#9CA3AF' }} axisLine={false} tickLine={false} minTickGap={24} />
-                    <YAxis tick={{ fontSize: 10, fill: '#9CA3AF' }} axisLine={false} tickLine={false} width={48} />
+                    <CartesianGrid strokeDasharray="3 4" stroke="var(--color-line)" vertical={false} />
+                    <XAxis dataKey="day" tick={{ fontSize: 10, fill: 'var(--color-muted)' }} axisLine={false} tickLine={false} minTickGap={24} />
+                    <YAxis tick={{ fontSize: 10, fill: 'var(--color-muted)' }} axisLine={false} tickLine={false} width={48} />
                     <Tooltip contentStyle={tooltipStyle} />
-                    <Area type="monotone" dataKey="tokensIn" name="Input" stroke="#111111" strokeWidth={1.6} fill="url(#tokensIn)" />
+                    <Area type="monotone" dataKey="tokensIn" name="Input" stroke="var(--color-primary)" strokeWidth={1.6} fill="url(#tokensIn)" />
                     <Area type="monotone" dataKey="tokensOut" name="Output" stroke="#9CA3AF" strokeWidth={1.6} fill="url(#tokensOut)" />
                   </AreaChart>
                 </ResponsiveContainer>
@@ -170,11 +170,11 @@ export default function UsagePage() {
                 <div className="h-[220px] w-full">
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={series} margin={{ top: 4, right: 8, bottom: 0, left: -16 }}>
-                      <CartesianGrid strokeDasharray="3 4" stroke="#E5E5E5" vertical={false} />
-                      <XAxis dataKey="day" tick={{ fontSize: 10, fill: '#9CA3AF' }} axisLine={false} tickLine={false} minTickGap={24} />
-                      <YAxis tick={{ fontSize: 10, fill: '#9CA3AF' }} axisLine={false} tickLine={false} width={40} />
+                      <CartesianGrid strokeDasharray="3 4" stroke="var(--color-line)" vertical={false} />
+                      <XAxis dataKey="day" tick={{ fontSize: 10, fill: 'var(--color-muted)' }} axisLine={false} tickLine={false} minTickGap={24} />
+                      <YAxis tick={{ fontSize: 10, fill: 'var(--color-muted)' }} axisLine={false} tickLine={false} width={40} />
                       <Tooltip contentStyle={tooltipStyle} />
-                      <Bar dataKey="tools" name="Executions" fill="#111111" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="tools" name="Executions" fill="var(--color-primary)" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
@@ -190,11 +190,11 @@ export default function UsagePage() {
                   <div className="h-[220px] w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={data.byModel.map((row) => ({ model: row.model, tokens: Number(row.tokens) }))} layout="vertical" margin={{ left: 8, right: 12 }}>
-                        <CartesianGrid strokeDasharray="3 4" stroke="#E5E5E5" horizontal={false} />
-                        <XAxis type="number" tick={{ fontSize: 10, fill: '#9CA3AF' }} axisLine={false} tickLine={false} />
-                        <YAxis type="category" dataKey="model" width={130} tick={{ fontSize: 10, fill: '#4B4B4B' }} axisLine={false} tickLine={false} />
+                        <CartesianGrid strokeDasharray="3 4" stroke="var(--color-line)" horizontal={false} />
+                        <XAxis type="number" tick={{ fontSize: 10, fill: 'var(--color-muted)' }} axisLine={false} tickLine={false} />
+                        <YAxis type="category" dataKey="model" width={130} tick={{ fontSize: 10, fill: 'var(--color-fg)' }} axisLine={false} tickLine={false} />
                         <Tooltip contentStyle={tooltipStyle} />
-                        <Bar dataKey="tokens" name="Tokens" fill="#242424" radius={[0, 3, 3, 0]} />
+                        <Bar dataKey="tokens" name="Tokens" fill="var(--color-primary-soft)" radius={[0, 3, 3, 0]} />
                       </BarChart>
                     </ResponsiveContainer>
                   </div>

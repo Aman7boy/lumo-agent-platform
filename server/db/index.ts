@@ -4,6 +4,7 @@ import { vector } from '@electric-sql/pglite-pgvector';
 import { citext } from '@electric-sql/pglite/contrib/citext';
 import pg from 'pg';
 import { config } from '../config.js';
+import { logger } from '../lib/logger.js';
 
 export type Row = Record<string, any>;
 
@@ -31,6 +32,34 @@ type Driver = 'pglite' | 'pg';
 let driver: Driver = 'pglite';
 let lite: PGlite | null = null;
 let pool: pg.Pool | null = null;
+
+/**
+ * A checked-out pg client that emits 'error' (for example ECONNABORTED when the
+ * peer resets the TLS socket) has no listener, so Node treats it as an
+ * uncaught exception and kills the whole API process. That is what produced
+ * the HTTP 502s. Every leased client gets this guard: log the fault and destroy
+ * that one client so the pool can replace it.
+ */
+export function guardPoolClient(client: pg.PoolClient): void {
+  if (client.listenerCount('error') > 0) return;
+  client.on('error', (error: NodeJS.ErrnoException) => {
+    logger.warn('postgres client socket error', { code: error.code, error: error.message });
+    try {
+      client.release(true);
+    } catch {
+      /* pool already reclaimed the client */
+    }
+  });
+}
+
+/** Releasing twice must never throw out of a finally block. */
+function releaseClient(client: pg.PoolClient, destroy = false): void {
+  try {
+    client.release(destroy);
+  } catch {
+    /* already released */
+  }
+}
 
 /** PGlite is a single embedded connection, so access is serialised. */
 let gate: Promise<void> = Promise.resolve();
@@ -86,7 +115,24 @@ export async function dbExec(sql: string): Promise<void> {
 export async function initDb(): Promise<void> {
   if (config.databaseUrl) {
     driver = 'pg';
-    pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 });
+    pool = new pg.Pool({
+      connectionString: config.databaseUrl,
+      max: 10,
+      // Fail a connection attempt instead of hanging a request forever, and
+      // recycle idle sockets before Neon/PgBouncer closes them underneath us.
+      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 30_000,
+      keepAlive: true,
+      application_name: 'lumo-api',
+    });
+    // Idle clients also emit 'error' when the server drops the connection.
+    // Without this listener Node crashes the process on the next write.
+    pool.on('error', (error) => {
+      logger.warn('idle postgres client error', {
+        code: (error as NodeJS.ErrnoException).code,
+        error: error.message,
+      });
+    });
     await pool.query('SELECT 1');
     return;
   }
@@ -110,10 +156,11 @@ export async function dbQuery<T = Row>(
     if (store) return store.q.query<T>(sql, params);
     if (driver === 'pglite') return wrapLite().query<T>(sql, params);
     const client = await pool!.connect();
+    guardPoolClient(client);
     try {
       return await wrapClient(client).query<T>(sql, params);
     } finally {
-      client.release();
+      releaseClient(client);
     }
   });
 }
@@ -143,6 +190,7 @@ async function beginTx(): Promise<{ q: Q; commit: () => Promise<void>; rollback:
     };
   }
   const client = await pool!.connect();
+  guardPoolClient(client);
   const q = wrapClient(client);
   await q.query('BEGIN');
   return {
@@ -157,7 +205,7 @@ async function beginTx(): Promise<{ q: Q; commit: () => Promise<void>; rollback:
         /* ignore */
       }
     },
-    end: async () => client.release(),
+    end: async () => releaseClient(client),
   };
 }
 

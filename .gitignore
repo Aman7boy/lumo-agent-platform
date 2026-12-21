@@ -7,3 +7,7 @@ data
 .DS_Store
 coverage
 artifacts
+.neon
+
+# Playwright OS libraries for the dev/preview sandbox (no sudo). Copied by scripts/dev.mjs if missing.
+vendor/playwright-libs/

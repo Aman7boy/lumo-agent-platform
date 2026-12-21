@@ -544,14 +544,20 @@ function ChannelModal({ target, onClose, onSaved }: { target: { deployment: Depl
   const [result, setResult] = useState<any>(null);
   const kind = target?.kind;
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: (useConfiguredProvider?: boolean) => {
       if (!target) throw new Error('No deployment selected');
       const id = target.deployment.id;
       if (kind === 'telegram') {
-        return api(`/delivery/deployments/${id}/channels/telegram`, { method: 'POST', body: { botToken } });
+        return api(`/delivery/deployments/${id}/channels/telegram`, {
+          method: 'POST',
+          body: useConfiguredProvider ? { useConfiguredProvider: true } : { botToken },
+        });
       }
       if (kind === 'whatsapp') {
-        return api(`/delivery/deployments/${id}/channels/whatsapp`, { method: 'POST', body: wa });
+        return api(`/delivery/deployments/${id}/channels/whatsapp`, {
+          method: 'POST',
+          body: useConfiguredProvider ? { useConfiguredProvider: true } : wa,
+        });
       }
       return api(`/delivery/deployments/${id}/channels`, {
         method: 'POST',
@@ -621,9 +627,19 @@ function ChannelModal({ target, onClose, onSaved }: { target: { deployment: Depl
         )}
         {save.error ? <p className="text-sm text-danger">{(save.error as Error).message}</p> : null}
         {!result ? (
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button onClick={onClose}>Cancel</Button>
-            <Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>Connect</Button>
+            {kind === 'telegram' || kind === 'whatsapp' ? (
+              <Button
+                variant="outline"
+                loading={save.isPending}
+                title="Uses the default active, tested provider from Service configuration"
+                onClick={() => save.mutate(true)}
+              >
+                Use configured provider
+              </Button>
+            ) : null}
+            <Button variant="primary" loading={save.isPending} onClick={() => save.mutate(false)}>Connect</Button>
           </div>
         ) : null}
       </div>

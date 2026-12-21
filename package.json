@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:server": "tsx watch server/index.ts",
+    "worker:browser": "tsx server/worker/browser-worker.ts",
     "dev:client": "vite",
     "build": "vite build && tsc -p tsconfig.json && node scripts/copy-migrations.mjs",
     "start": "NODE_ENV=production node dist/server/index.js",
@@ -19,11 +20,15 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "package:hostinger": "node scripts/package-hostinger.mjs",
     "test:api": "tsx tests/api.test.ts",
+    "test:runtime": "tsx tests/runtime.test.ts",
     "test:ocr": "tsx tests/ocr.test.ts",
+    "test:ocr:real": "tsx tests/ocr-tesseract.test.ts",
     "test:documents": "tsx tests/document-codes.test.ts",
     "test:telegram": "tsx tests/telegram-center.test.ts",
     "test:ai": "tsx tests/ai-providers.test.ts",
-    "test:db": "tsx tests/db-resilience.test.ts"
+    "test:db": "tsx tests/db-resilience.test.ts",
+    "test:configuration": "tsx tests/configuration.test.ts",
+    "test:google-workspace": "tsx tests/google-workspace.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1186.0",
@@ -44,6 +49,8 @@
     "mammoth": "^1.13.0",
     "multer": "^2.5.0",
     "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
     "playwright": "^1.66.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

@@ -1,0 +1,422 @@
+// Lumo — multi-tenant AI Agent Builder (reference schema for the
+// Neon PostgreSQL model). The running application uses the SQL migrations in
+// server/db/migrations (they also create RLS policies, pgvector and the
+// nexus_app role). This Prisma schema is the vendor-portable model of the
+// same tables and is generated to match them: keep the two in sync.
+// `workspaceId` in the target model is `org_id` in SQL and `organizations`
+// is the `workspaces` table.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  directUrl  = env("DIRECT_URL")
+}
+
+enum WorkspaceType {
+  INDIVIDUAL
+  BUSINESS
+  AGENCY
+}
+
+enum WorkspaceMemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum AgentVisibility {
+  PRIVATE
+  WORKSPACE
+  PUBLIC_LINK
+}
+
+enum AgentStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  ARCHIVED
+}
+
+enum IntegrationProviderKey {
+  COMPOSIO
+  NATIVE
+  GOOGLE_NATIVE
+  MICROSOFT_NATIVE
+  MCP
+  ZAPIER
+  CUSTOM_API
+}
+
+enum IntegrationStatus {
+  DISCONNECTED
+  PENDING
+  CONNECTED
+  EXPIRED
+  ERROR
+}
+
+model User {
+  id            String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email         String              @unique
+  name          String?
+  passwordHash  String?             @map("password_hash")
+  emailVerified Boolean             @default(false) @map("email_verified")
+  isPlatformAdmin Boolean           @default(false) @map("is_platform_admin")
+  isPlatformOwner Boolean           @default(false) @map("is_platform_owner")
+  lastLoginAt   DateTime?           @map("last_login_at")
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+  deletedAt     DateTime?           @map("deleted_at")
+
+  memberships        WorkspaceMember[]
+  ownedWorkspaces    Workspace[]       @relation("WorkspaceOwner")
+  authorizedConnections IntegrationConnection[] @relation("ConnectionAuthorizer")
+  auditLogs          AuditLog[]
+
+  @@map("users")
+}
+
+model Workspace {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                String
+  slug                String          @unique
+  type                WorkspaceType   @default(BUSINESS)
+  ownerUserId         String          @map("owner_user_id") @db.Uuid
+  owner               User            @relation("WorkspaceOwner", fields: [ownerUserId], references: [id])
+  /// Hidden outside identity: workspace_<uuid without dashes>. Never shown
+  /// to end users; used only by the Integration Gateway to scope Composio
+  /// entities to this workspace.
+  integrationIdentity String          @unique @map("integration_identity")
+  parentWorkspaceId   String?         @map("parent_workspace_id") @db.Uuid
+  parentWorkspace     Workspace?      @relation("AgencyClients", fields: [parentWorkspaceId], references: [id])
+  clientWorkspaces    Workspace[]     @relation("AgencyClients")
+  planId              String          @map("plan_id")
+  status              String          @default("active")
+  settings            Json            @default("{}")
+  createdAt           DateTime        @default(now()) @map("created_at")
+  updatedAt           DateTime        @updatedAt @map("updated_at")
+  deletedAt           DateTime?       @map("deleted_at")
+
+  members             WorkspaceMember[]
+  agents              Agent[]
+  integrations        Integration[]
+  connections         IntegrationConnection[]
+  toolPermissions     ToolPermission[]
+  integrationPermissions AgentIntegrationPermission[]
+  auditLogs           AuditLog[]
+  oauthStates         OAuthState[]
+
+  @@index([type, deletedAt])
+  @@index([parentWorkspaceId])
+  @@map("organizations")
+}
+
+model WorkspaceMember {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String              @map("org_id") @db.Uuid
+  workspace   Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String              @map("user_id") @db.Uuid
+  user        User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role        WorkspaceMemberRole
+  status      String              @default("active")
+  createdAt   DateTime            @default(now()) @map("created_at")
+  updatedAt   DateTime            @updatedAt @map("updated_at")
+  deletedAt   DateTime?           @map("deleted_at")
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+  @@map("organization_members")
+}
+
+model Agent {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String          @map("org_id") @db.Uuid
+  workspace     Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name          String
+  description   String?
+  systemPrompt  String          @map("instructions")
+  model         String?
+  providerId    String?         @map("provider_id") @db.Uuid
+  temperature   Float           @default(0.7)
+  visibility    AgentVisibility @default(PRIVATE)
+  status        AgentStatus     @default(DRAFT)
+  createdBy     String?         @map("created_by") @db.Uuid
+  createdAt     DateTime        @default(now()) @map("created_at")
+  updatedAt     DateTime        @updatedAt @map("updated_at")
+  deletedAt     DateTime?       @map("deleted_at")
+
+  versions        AgentVersion[]
+  memories        AgentMemory[]
+  sessions        AgentSession[]
+  executions      AgentExecution[]
+  toolPermissions ToolPermission[]
+  integrationPermissions AgentIntegrationPermission[]
+
+  @@index([workspaceId, status])
+  @@index([workspaceId, deletedAt])
+  @@map("agents")
+}
+
+model AgentVersion {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String    @map("org_id") @db.Uuid
+  agentId     String    @map("agent_id") @db.Uuid
+  agent       Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  version     Int
+  snapshot    Json
+  createdBy   String?   @map("created_by") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  @@unique([agentId, version])
+  @@index([workspaceId, agentId])
+  @@map("agent_versions")
+}
+
+model AgentMemory {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String    @map("org_id") @db.Uuid
+  agentId     String    @map("agent_id") @db.Uuid
+  agent       Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  userId      String?   @map("user_id") @db.Uuid
+  scope       String    @default("user")
+  key         String
+  value       String
+  importance  Int       @default(1)
+  lastUsedAt  DateTime? @map("last_used_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  @@index([agentId, scope, userId])
+  @@map("agent_memory")
+}
+
+model AgentSession {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String    @map("org_id") @db.Uuid
+  agentId       String    @map("agent_id") @db.Uuid
+  agent         Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  userId        String?   @map("user_id") @db.Uuid
+  channel       String    @default("web")
+  externalRef   String?   @map("external_ref")
+  title         String?
+  status        String    @default("active")
+  metadata      Json      @default("{}")
+  lastMessageAt DateTime? @map("last_message_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  messages      Message[]
+  executions    AgentExecution[]
+
+  @@unique([agentId, externalRef])
+  @@index([workspaceId, agentId, lastMessageAt])
+  @@map("conversations")
+}
+
+model Message {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId    String    @map("org_id") @db.Uuid
+  sessionId      String    @map("conversation_id") @db.Uuid
+  session        AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role           String
+  content        String    @default("")
+  toolCalls      Json?     @map("tool_calls")
+  toolCallId     String?   @map("tool_call_id")
+  toolName       String?   @map("tool_name")
+  tokensIn       Int       @default(0) @map("tokens_in")
+  tokensOut      Int       @default(0) @map("tokens_out")
+  model          String?
+  provider       String?
+  latencyMs      Int?      @map("latency_ms")
+  status         String    @default("complete")
+  error          String?
+  metadata       Json      @default("{}")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at")
+
+  @@index([sessionId, createdAt])
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@map("messages")
+}
+
+model AgentExecution {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String    @map("org_id") @db.Uuid
+  agentId       String?   @map("agent_id") @db.Uuid
+  agent         Agent?    @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  sessionId     String?   @map("conversation_id") @db.Uuid
+  session       AgentSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  toolId        String?   @map("tool_id") @db.Uuid
+  toolKey       String?   @map("tool_key")
+  kind          String
+  status        String
+  input         Json?
+  output        Json?
+  error         String?
+  durationMs    Int?      @map("duration_ms")
+  approvalStatus String?  @map("approval_status")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@index([agentId, createdAt(sort: Desc)])
+  @@map("tool_executions")
+}
+
+model Integration {
+  id          String    @id
+  workspaceId String?   @map("org_id") @db.Uuid
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  category    String
+  description String
+  authType    String    @map("auth_type")
+  provider    IntegrationProviderKey @default(COMPOSIO)
+  toolkitSlug String?   @map("toolkit_slug")
+  configSchema Json     @default("[]") @map("config_schema")
+  capabilities String[] @default([])
+  isAvailable Boolean   @default(true) @map("is_available")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  connections IntegrationConnection[]
+  agentPermissions AgentIntegrationPermission[]
+
+  @@index([workspaceId, provider])
+  @@map("integrations")
+}
+
+/// ProviderConnection: the workspace-owned connection behind one
+/// integration. `provider` is the ConnectionSource (COMPOSIO, native
+/// adapters, MCP, Zapier); `providerConnectionId`/`providerMetadata` hold
+/// that source's account reference, backend-only. Agents never see them.
+model IntegrationConnection {
+  id                String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String                 @map("org_id") @db.Uuid
+  workspace         Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  integrationId     String                 @map("integration_id")
+  integration       Integration            @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  provider          IntegrationProviderKey @default(COMPOSIO)
+  mode              String                 @default("composio")
+  name              String                 @default("default")
+  /// Encrypted credentials (AES-256-GCM, server-side only). Never returned.
+  credentialsEnc    String                 @map("credentials_enc")
+  status            IntegrationStatus      @default(DISCONNECTED)
+  externalAccountId String?                @map("external_account_id")
+  providerConnectionId String?             @map("provider_connection_id")
+  providerMetadata  Json                   @default("{}") @map("provider_metadata")
+  entityId          String?                @map("entity_id")
+  authorizedBy      String?                @map("authorized_by") @db.Uuid
+  authorizer        User?                  @relation("ConnectionAuthorizer", fields: [authorizedBy], references: [id], onDelete: SetNull)
+  tokenExpiresAt    DateTime?              @map("token_expires_at")
+  expiresAt         DateTime?              @map("expires_at")
+  lastVerifiedAt    DateTime?              @map("last_verified_at")
+  lastUsedAt        DateTime?              @map("last_used_at")
+  lastError         String?                @map("last_error")
+  metadata          Json                   @default("{}")
+  createdBy         String?                @map("created_by") @db.Uuid
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+  deletedAt         DateTime?              @map("deleted_at")
+
+  toolPermissions   ToolPermission[]
+
+  @@unique([workspaceId, integrationId, name])
+  @@index([workspaceId, provider, integrationId])
+  @@index([externalAccountId])
+  @@map("integration_credentials")
+}
+
+model ToolPermission {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String    @map("org_id") @db.Uuid
+  workspace     Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  agentId       String    @map("agent_id") @db.Uuid
+  agent         Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  credentialId  String    @map("credential_id") @db.Uuid
+  credential    IntegrationConnection @relation(fields: [credentialId], references: [id], onDelete: Cascade)
+  allowed       Boolean
+  createdBy     String?   @map("created_by") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  @@unique([agentId, credentialId])
+  @@index([workspaceId, agentId])
+  @@index([credentialId])
+  @@map("tool_permissions")
+}
+
+
+/// AgentIntegrationPermission: which agents may consume which workspace
+/// integration. Workspace owns the connection; this row is the only link
+/// an agent has to it. No connection id, entity id, or token is stored.
+model AgentIntegrationPermission {
+  id            String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String @map("org_id") @db.Uuid
+  workspace     Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  agentId       String @map("agent_id") @db.Uuid
+  agent         Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  integrationId String @map("integration_id")
+  integration   Integration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  enabled       Boolean @default(true)
+  createdBy     String? @map("created_by") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  @@unique([agentId, integrationId])
+  @@index([workspaceId, agentId])
+  @@index([workspaceId, integrationId])
+  @@map("agent_integration_permissions")
+}
+
+model AuditLog {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String?   @map("org_id") @db.Uuid
+  workspace     Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId        String?   @map("actor_user_id") @db.Uuid
+  user          User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action        String
+  resourceType  String?   @map("resource_type")
+  resource      String?   @map("resource_id")
+  metadata      Json      @default("{}")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@index([workspaceId, action, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model OAuthState {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId     String    @map("org_id") @db.Uuid
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  stateHash       String    @unique @map("state_hash")
+  integrationId   String    @map("integration_id")
+  userId          String?   @map("user_id") @db.Uuid
+  connectionScope String    @default("org_workspace") @map("connection_scope")
+  returnPath      String?   @map("return_path")
+  expiresAt       DateTime  @map("expires_at")
+  consumedAt      DateTime? @map("consumed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  deletedAt       DateTime? @map("deleted_at")
+
+  @@index([workspaceId, expiresAt])
+  @@map("integration_oauth_states")
+}

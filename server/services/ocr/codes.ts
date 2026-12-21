@@ -10,15 +10,20 @@
  * redirect, or executes anything from a code; it only reports what was found and
  * classifies the payload type for display.
  */
-import {
+import zxing from '@zxing/library';
+import type { DecodeHintType as DecodeHintTypeType } from '@zxing/library';
+import { renderPdfPages, isPdfBuffer } from './render.js';
+
+// Node 22 cannot detect the named exports of the CommonJS @zxing/library build,
+// so read them from the default export at runtime.
+const {
   BarcodeFormat,
   BinaryBitmap,
   DecodeHintType,
   HybridBinarizer,
   MultiFormatReader,
   RGBLuminanceSource,
-} from '@zxing/library';
-import { renderPdfPages, isPdfBuffer } from './render.js';
+} = zxing;
 
 export interface DecodedCode {
   /** QR Code, EAN-13, Code 128 and so on, as reported by the decoder. */
@@ -39,7 +44,7 @@ export interface CodeScanResult {
   scannedPages: number;
 }
 
-const CODE_FORMATS: BarcodeFormat[] = [
+const CODE_FORMATS = [
   BarcodeFormat.QR_CODE,
   BarcodeFormat.DATA_MATRIX,
   BarcodeFormat.PDF_417,
@@ -84,7 +89,7 @@ function luminanceFromImageData(data: Uint8ClampedArray): Uint8ClampedArray {
 
 function decodeLuminance(luminance: Uint8ClampedArray, width: number, height: number): { format: string; text: string; points?: { x: number; y: number }[] } | null {
   if (width < 20 || height < 20) return null;
-  const hints = new Map<DecodeHintType, unknown>();
+  const hints = new Map<DecodeHintTypeType, unknown>();
   hints.set(DecodeHintType.POSSIBLE_FORMATS, CODE_FORMATS);
   hints.set(DecodeHintType.TRY_HARDER, true);
   const reader = new MultiFormatReader();

@@ -1,6 +1,6 @@
-# Lumo → Hostinger Business (`agents.creovatehq.com`)
+# Lumo → Hostinger Business (`agent.creovatehq.com`)
 
-> **Scope:** create one independent Node.js website for `agents.creovatehq.com`.
+> **Scope:** create one independent Node.js website for `agent.creovatehq.com`.
 > Never edit `creovatehq.com`, `www.creovatehq.com`, its document root, its
 > environment, its database, its DNS records, or its Node.js settings.
 
@@ -25,7 +25,7 @@ Those steps below are therefore manual in hPanel.
 
 ## 0. Before you start (isolation guardrails)
 
-- Do **all** work under `agents.creovatehq.com`; never open or save into
+- Do **all** work under `agent.creovatehq.com`; never open or save into
   `/home/u976061509/domains/creovatehq.com`.
 - Do not edit any existing DNS record. A new subdomain record is additive.
 - Do not change nameservers, email (MX/TXT), or `www`.
@@ -50,13 +50,13 @@ Creates `artifacts/lumo-hostinger.tar.gz` containing `dist/`, `package.json`,
 
 1. hPanel → **Websites** → **Add website** (or **Subdomains** while
    `creovatehq.com` is selected).
-2. Choose **Subdomain**, enter `agents`, domain `creovatehq.com`.
+2. Choose **Subdomain**, enter `agent`, domain `creovatehq.com`.
 3. Document root should be
-   `/home/u976061509/domains/agents.creovatehq.com/public_html`.
+   `/home/u976061509/domains/agent.creovatehq.com/public_html`.
 4. Create. Hostinger adds the single required DNS record automatically because
    the domain uses Hostinger nameservers. Do **not** add a second record for the
    same host.
-5. Verify: after propagation, `dig +short agents.creovatehq.com` returns
+5. Verify: after propagation, `dig +short agent.creovatehq.com` returns
    Hostinger's edge target and `https://creovatehq.com` is unchanged.
 
 > If hPanel offers only "Add website → Node.js", choose that; the subdomain is
@@ -66,19 +66,19 @@ Creates `artifacts/lumo-hostinger.tar.gz` containing `dist/`, `package.json`,
 
 ## 3. Create the Node.js application (hPanel)
 
-1. hPanel → **Websites** → `agents.creovatehq.com` → **Advanced** → **Node.js**
+1. hPanel → **Websites** → `agent.creovatehq.com` → **Advanced** → **Node.js**
    (or **Node.js** in the website dashboard).
 2. **Create application**:
    - Node.js version: **22** (if 22 is unavailable, use the highest offered and
      report it; the app requires >= 20.12).
    - Application root: the subdomain folder (ideally a non-public
-     `.../agents.creovatehq.com/app`; startup file must be reachable from it).
-   - Application URL: `agents.creovatehq.com`.
+     `.../agent.creovatehq.com/app`; startup file must be reachable from it).
+   - Application URL: `agent.creovatehq.com`.
    - Application startup file: `dist/server/index.js`.
 3. Upload the artifact contents to the application root (File Manager or SFTP),
    then run **NPM install** in hPanel, or over SSH:
    ```bash
-   cd ~/domains/agents.creovatehq.com/app
+   cd ~/domains/agent.creovatehq.com/app
    npm ci --omit=dev
    ```
 4. Restart the application.
@@ -98,8 +98,8 @@ Required:
 | --- | --- |
 | `NODE_ENV` | `production` |
 | `PORT` | the port hPanel assigns (often `3000`) |
-| `APP_URL` | `https://agents.creovatehq.com` |
-| `DATA_DIR` | absolute path outside `public_html`, e.g. `/home/u976061509/domains/agents.creovatehq.com/data` |
+| `APP_URL` | `https://agent.creovatehq.com` |
+| `DATA_DIR` | absolute path outside `public_html`, e.g. `/home/u976061509/domains/agent.creovatehq.com/data` |
 | `MASTER_KEY` | `openssl rand -base64 32` |
 | `SESSION_SECRET` | `openssl rand -base64 48` |
 | `RESEND_API_KEY` | optional |
@@ -113,7 +113,7 @@ Persistent paths created automatically under `DATA_DIR`:
 
 ## 5. SSL / HTTPS
 
-hPanel → `agents.creovatehq.com` → **Security** → **SSL** → install the free
+hPanel → `agent.creovatehq.com` → **Security** → **SSL** → install the free
 certificate (Auto SSL). Wait for `Active`, then force HTTPS. This does not
 affect the certificate of `creovatehq.com`.
 
@@ -139,7 +139,7 @@ a compatible alternative.
    **direct** (non-pooler) URL, so DDL and `CREATE ROLE` definitely run outside
    PgBouncer transaction pooling and concurrent processes cannot race:
    ```bash
-   cd ~/domains/agents.creovatehq.com/app
+   cd ~/domains/agent.creovatehq.com/app
    DATABASE_URL='<direct-url-without--pooler>' node dist/server/db/migrate.js
    ```
    Expect nine `migration applied` lines. Re-running is a no-op. Keep the
@@ -163,7 +163,7 @@ and is only created with your approval.
 - Hostinger shared hosting may suspend an idle Passenger app. Add a **Cron Job**
   (hPanel → Advanced → Cron Jobs) every minute:
   ```
-  curl -fsS https://agents.creovatehq.com/health >/dev/null
+  curl -fsS https://agent.creovatehq.com/health >/dev/null
   ```
   This wakes the app so the worker resumes. Jobs are persisted in the database,
   so nothing is lost, but cadence is best-effort.
@@ -178,7 +178,7 @@ least one process is warm.
 Run after the app reports healthy:
 
 ```bash
-curl -fsS https://agents.creovatehq.com/health
+curl -fsS https://agent.creovatehq.com/health
 curl -fsS -o /dev/null -w '%{http_code}\n' https://creovatehq.com
 curl -fsS -o /dev/null -w '%{http_code}\n' https://www.creovatehq.com
 ```

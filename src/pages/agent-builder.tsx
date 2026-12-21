@@ -25,7 +25,7 @@ import {
   Volume2,
   Wrench,
 } from 'lucide-react';
-import { api, formatNumber, timeAgo } from '../lib/api';
+import { api, csrfToken, formatNumber, getStoredOrgId, refreshCsrfToken, timeAgo } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { ChatPanel } from '../components/chat';
 import {
@@ -89,6 +89,37 @@ interface Tool {
   kind: string;
   requiresApproval: boolean;
   isSystem: boolean;
+  integrationId?: string | null;
+  config?: {
+    provider?: string;
+    toolkit?: string;
+    toolSlug?: string;
+    risk?: 'read' | 'write' | 'unknown';
+    integrationId?: string;
+  };
+}
+
+interface BuilderConnection {
+  id: string;
+  integrationId: string;
+  integrationName: string;
+  provider: string;
+  mode: string;
+  name: string;
+  status: string;
+  accountLabel: string | null;
+  lastVerifiedAt: string | null;
+  lastUsedAt: string | null;
+  agents: { id: string; name: string }[];
+  connectionScope?: string;
+}
+
+interface BuilderToolkitAction {
+  slug: string;
+  name: string;
+  description: string;
+  risk: 'read' | 'write' | 'unknown';
+  enabled: boolean;
 }
 
 interface KnowledgeSource {
@@ -346,7 +377,7 @@ function TemplatePicker({ onPick, onBlank }: { onPick: (template: Template) => v
           ))}
           <button
             onClick={onBlank}
-            className="flex min-h-[132px] flex-col items-center justify-center rounded-xl border border-dashed border-line bg-[#FFFFFF] p-4 text-center transition-colors hover:border-primary/40"
+            className="flex min-h-[132px] flex-col items-center justify-center rounded-xl border border-dashed border-line bg-surface p-4 text-center transition-colors hover:border-primary/40"
           >
             <Plus className="h-5 w-5 text-primary" />
             <p className="mt-2 text-[13px] font-medium text-fg">Start from scratch</p>
@@ -388,6 +419,43 @@ export default function AgentBuilderPage() {
     queryFn: () => api('/providers'),
   });
   const toolsQuery = useQuery<{ tools: Tool[] }>({ queryKey: ['tools'], queryFn: () => api('/tools') });
+  const connectionsQuery = useQuery<{ connections: BuilderConnection[] }>({
+    queryKey: ['integration-connections'],
+    queryFn: () => api('/integrations/connections'),
+  });
+  const [builderConnectionId, setBuilderConnectionId] = useState<string>('');
+  const [builderActionSelection, setBuilderActionSelection] = useState<Record<string, boolean | null>>({});
+  const builderActionsQuery = useQuery<{ actions: BuilderToolkitAction[] }>({
+    queryKey: ['builder-composio-actions', builderConnectionId],
+    queryFn: () => api(`/integrations/connections/${builderConnectionId}/actions`),
+    enabled: Boolean(builderConnectionId),
+  });
+  useEffect(() => {
+    if (builderActionsQuery.data) {
+      const next: Record<string, boolean | null> = {};
+      for (const action of builderActionsQuery.data.actions) next[action.slug] = action.enabled ? true : null;
+      setBuilderActionSelection(next);
+    }
+  }, [builderActionsQuery.data]);
+  const saveBuilderActions = useMutation({
+    mutationFn: async () => {
+      const actions = Object.entries(builderActionSelection)
+        .filter(([, enabled]) => enabled === true)
+        .map(([slug]) => ({ slug }));
+      const result = await api<{ enabled: number }>(`/integrations/connections/${builderConnectionId}/actions`, {
+        method: 'POST',
+        body: { actions },
+      });
+      await api<{ redirectUrl: string }>(`/integrations/connections/${builderConnectionId}/test`, { method: 'POST', body: {} }).catch(() => {});
+      return result;
+    },
+    onSuccess: async (result) => {
+      push({ tone: 'success', title: 'Tools & Integrations saved', description: `${result.enabled} action(s) enabled for this connected account.` });
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ['tools'] }), queryClient.invalidateQueries({ queryKey: ['integration-connections'] }), queryClient.invalidateQueries({ queryKey: ['builder-composio-actions'] })]);
+      await toolsQuery.refetch();
+    },
+    onError: (error) => push({ tone: 'error', title: 'Could not save Tools & Integrations', description: (error as Error).message }),
+  });
   const knowledgeQuery = useQuery<{ sources: KnowledgeSource[] }>({
     queryKey: ['knowledge'],
     queryFn: () => api('/knowledge'),
@@ -480,19 +548,35 @@ export default function AgentBuilderPage() {
   const previewVoice = async () => {
     if (!existing) return;
     setVoicePreviewing(true);
-    try {
-      const response = await fetch(`/api/voice/synthesize`, {
+    const send = () => {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'x-csrf-token': csrfToken(),
+      };
+      const orgId = getStoredOrgId();
+      if (orgId) headers['x-org-id'] = orgId;
+      return fetch(`/api/voice/synthesize`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-csrf-token': document.cookie.split('; ').find((c) => c.startsWith('nexus_csrf='))?.split('=')[1] ?? '',
-          'x-org-id': localStorage.getItem('nexus.currentOrg') ?? '',
-        },
+        headers,
+        credentials: 'same-origin',
         body: JSON.stringify({ agentId: existing.id, text: 'Hello, this is a voice preview from your agent.' }),
       });
+    };
+    try {
+      let response = await send();
+      if (response.status === 403) {
+        const probe = response.clone();
+        const payload: any = await probe.json().catch(() => null);
+        if (payload?.error?.code === 'csrf_failed') {
+          await refreshCsrfToken();
+          response = await send();
+        }
+      }
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
-        throw new Error(payload?.error?.message ?? `Voice provider returned ${response.status}`);
+        const reason = payload?.error?.reason ?? payload?.error?.code;
+        const rid = payload?.error?.requestId ? ` (ref ${payload.error.requestId}${reason ? `, ${reason}` : ''})` : '';
+        throw new Error(`${payload?.error?.message ?? `Voice provider returned ${response.status}`}${rid}`);
       }
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
@@ -791,7 +875,7 @@ export default function AgentBuilderPage() {
                     </Field>
                   </div>
                   {draft.aiProviderId ? (
-                    <div className="rounded-lg border border-line bg-[#FFFFFF] p-3">
+                    <div className="rounded-lg border border-line bg-surface p-3">
                       <p className="text-[11px] uppercase tracking-wide text-muted">Selected connection</p>
                       <p className="mt-1 font-mono text-[12px] text-fg">
                         {usableProviders.find((provider) => provider.id === draft.aiProviderId)?.name ?? 'Provider'} ·{' '}
@@ -847,6 +931,80 @@ export default function AgentBuilderPage() {
               <>
                 <Card>
                   <CardHeader
+                    title="Tools & Integrations"
+                    description="Connect the customer's own accounts (Composio or native OAuth), pick the exact actions this agent may use, then attach those tools below. Read actions run automatically; write actions pause for approval unless you change them."
+                    action={
+                      <Link to="/app/integrations">
+                        <Button size="sm" variant="ghost" icon={<Plus className="h-3 w-3" />}>
+                          Connect account
+                        </Button>
+                      </Link>
+                    }
+                  />
+                  <CardBody className="space-y-3">
+                    {(connectionsQuery.data?.connections ?? []).length === 0 ? (
+                      <p className="text-[12.5px] text-muted">
+                        No connected accounts yet. Open the Integration Center, choose an application, and connect the customer's own account. Only actions the toolkit really supports can be assigned.
+                      </p>
+                    ) : (
+                      <>
+                        <Field label="Connected account" htmlFor="builder-connection">
+                          <Select id="builder-connection" value={builderConnectionId} onChange={(event) => setBuilderConnectionId(event.target.value)} className="w-full sm:w-96">
+                            <option value="">Select a connected account…</option>
+                            {(connectionsQuery.data?.connections ?? []).map((connection) => (
+                              <option key={connection.id} value={connection.id}>
+                                {connection.integrationName} — {connection.accountLabel ?? connection.name} ({connection.status})
+                              </option>
+                            ))}
+                          </Select>
+                        </Field>
+                        {builderConnectionId ? (
+                          builderActionsQuery.isLoading ? (
+                            <LoadingBlock lines={4} />
+                          ) : builderActionsQuery.error ? (
+                            <p className="text-[12px] text-danger">{(builderActionsQuery.error as Error).message}</p>
+                          ) : (builderActionsQuery.data?.actions ?? []).length === 0 ? (
+                            <p className="text-[12px] text-muted">This connection has no actions in the catalog yet. For a native connection, its tools appear in the Tools list below.</p>
+                          ) : (
+                            <div className="space-y-2">
+                              <p className="text-[11.5px] text-muted">
+                                Tick only the actions this agent may use. The connected account stays bound to these actions; another agent does not get them automatically.
+                              </p>
+                              {(builderActionsQuery.data?.actions ?? []).map((action) => (
+                                <label key={action.slug} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={builderActionSelection[action.slug] === true}
+                                    onChange={(event) => setBuilderActionSelection((current) => ({ ...current, [action.slug]: event.target.checked }))}
+                                    className="mt-0.5 h-4 w-4 accent-[#111111]"
+                                  />
+                                  <span className="min-w-0 flex-1">
+                                    <span className="flex flex-wrap items-center gap-1.5">
+                                      <span className="text-[12.5px] font-medium text-fg">{action.name}</span>
+                                      <Badge tone={action.risk === 'read' ? 'neutral' : action.risk === 'write' ? 'warning' : 'neutral'}>
+                                        {action.risk === 'read' ? 'Read' : action.risk === 'write' ? 'Write — approval' : 'Approval'}
+                                      </Badge>
+                                    </span>
+                                    <span className="mt-0.5 block text-[11.5px] leading-relaxed text-muted">{action.description}</span>
+                                  </span>
+                                </label>
+                              ))}
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <Button size="sm" onClick={() => saveBuilderActions.mutate()} disabled={saveBuilderActions.isPending}>
+                                  Save Tools & Integrations
+                                </Button>
+                                <span className="text-[11.5px] text-muted">Then attach the new tools below with the checkboxes and save the agent.</span>
+                              </div>
+                            </div>
+                          )
+                        ) : null}
+                      </>
+                    )}
+                  </CardBody>
+                </Card>
+
+                <Card>
+                  <CardHeader
                     title="Tools"
                     description="Only attached tools can be called. Approval flags are enforced by the tool engine."
                     action={
@@ -864,7 +1022,7 @@ export default function AgentBuilderPage() {
                       tools.map((tool) => {
                         const attached = draft.tools.find((item) => item.toolId === tool.id);
                         return (
-                          <div key={tool.id} className="rounded-lg border border-line bg-[#FFFFFF] px-3 py-2.5">
+                          <div key={tool.id} className="rounded-lg border border-line bg-surface px-3 py-2.5">
                             <div className="flex items-start gap-3">
                               <input
                                 type="checkbox"
@@ -945,7 +1103,7 @@ export default function AgentBuilderPage() {
                       knowledge.map((source) => (
                         <label
                           key={source.id}
-                          className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-line bg-[#FFFFFF] px-3 py-2"
+                          className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-line bg-surface px-3 py-2"
                         >
                           <input
                             type="checkbox"
@@ -1038,7 +1196,7 @@ export default function AgentBuilderPage() {
                     </Field>
                   </div>
                   {existing ? (
-                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-[#FFFFFF] p-3">
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface p-3">
                       <Button
                         size="sm"
                         variant="outline"
@@ -1083,7 +1241,7 @@ export default function AgentBuilderPage() {
                             'rounded-lg border p-3 text-left transition-colors',
                             draft.memoryMode === option.id
                               ? 'border-primary/50 bg-primary/[0.06]'
-                              : 'border-line bg-[#FFFFFF] hover:border-line/80',
+                              : 'border-line bg-surface hover:border-line/80',
                           )}
                         >
                           <p className="text-[12.5px] font-medium text-fg">{option.title}</p>
@@ -1140,7 +1298,7 @@ export default function AgentBuilderPage() {
                         onClick={() => update('channel', option.id as Draft['channel'])}
                         className={cn(
                           'rounded-lg border p-3 text-left transition-colors',
-                          draft.channel === option.id ? 'border-primary/50 bg-primary/[0.06]' : 'border-line bg-[#FFFFFF]',
+                          draft.channel === option.id ? 'border-primary/50 bg-primary/[0.06]' : 'border-line bg-surface',
                         )}
                       >
                         <p className="text-[12.5px] font-medium text-fg">{option.title}</p>
@@ -1149,7 +1307,7 @@ export default function AgentBuilderPage() {
                     ))}
                   </div>
 
-                  <div className="rounded-lg border border-line bg-[#FFFFFF] p-3 text-[12px]">
+                  <div className="rounded-lg border border-line bg-surface p-3 text-[12px]">
                     <p className="font-medium text-fg">Readiness</p>
                     <ul className="mt-1.5 space-y-1">
                       {[
@@ -1372,7 +1530,7 @@ export default function AgentBuilderPage() {
                 ['Tool executions', detailQuery.data?.stats.toolExecutions ?? 0],
                 ['Last activity', timeAgo(detailQuery.data?.stats.lastActivityAt)],
               ].map(([label, value]) => (
-                <div key={String(label)} className="rounded-lg border border-line bg-[#FFFFFF] p-3">
+                <div key={String(label)} className="rounded-lg border border-line bg-surface p-3">
                   <p className="text-[11px] uppercase tracking-wide text-muted">{label}</p>
                   <p className="mt-1 text-[15px] font-semibold text-fg">{value}</p>
                 </div>
@@ -1448,7 +1606,7 @@ function AgentMemory({ agentId }: { agentId: string }) {
   return (
     <CardBody className="space-y-2">
       {data.memories.map((memory) => (
-        <div key={memory.id} className="rounded-lg border border-line bg-[#FFFFFF] px-3 py-2">
+        <div key={memory.id} className="rounded-lg border border-line bg-surface px-3 py-2">
           <div className="flex items-center gap-2">
             <Badge tone="neutral">{memory.scope}</Badge>
             <span className="font-mono text-[11px] text-fg">{memory.key}</span>

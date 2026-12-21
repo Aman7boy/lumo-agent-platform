@@ -15,9 +15,61 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import clsx from 'clsx';
-import { AlertTriangle, Check, Copy, Loader2, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Loader2, Moon, Sun, X } from 'lucide-react';
 
 export const cn = clsx;
+
+/* ---------------------------------- theme ---------------------------------- */
+
+const THEME_KEY = 'lumo-theme';
+
+export type Theme = 'light' | 'dark';
+
+export function getInitialTheme(): Theme {
+  try {
+    const saved = window.localStorage.getItem(THEME_KEY);
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    /* storage blocked */
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+export function applyTheme(theme: Theme) {
+  document.documentElement.classList.toggle('dark', theme === 'dark');
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0a0a0a' : '#ffffff');
+  try {
+    window.localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    /* storage blocked */
+  }
+}
+
+export function ThemeToggle({ className }: { className?: string }) {
+  const [theme, setTheme] = useState<Theme>(() =>
+    document.documentElement.classList.contains('dark') ? 'dark' : 'light',
+  );
+  const toggle = () => {
+    const next: Theme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    applyTheme(next);
+  };
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+      title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+      className={cn(
+        'inline-flex h-9 w-9 items-center justify-center rounded-full border border-line bg-surface text-muted shadow-card transition-all duration-200 hover:text-fg hover:shadow-lift active:scale-95',
+        className,
+      )}
+    >
+      {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+    </button>
+  );
+}
 
 /* ---------------------------------- button --------------------------------- */
 
@@ -25,14 +77,14 @@ type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'outline';
 type ButtonSize = 'sm' | 'md' | 'lg' | 'icon';
 
 const BUTTON_BASE =
-  'inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-ink disabled:cursor-not-allowed disabled:opacity-50 select-none whitespace-nowrap';
+  'inline-flex items-center justify-center gap-2 rounded-full font-medium tracking-[-0.01em] transition-all duration-200 ease-out active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-2 focus-visible:ring-offset-canvas disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 select-none whitespace-nowrap';
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary: 'bg-primary text-ink hover:bg-primary-soft shadow-[0_0_0_1px_rgba(17,17,17,0.25)]',
-  secondary: 'bg-elevated text-fg border border-line hover:border-[#D4D4D4] hover:bg-[#F0F0F0]',
+  primary: 'bg-primary text-on-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(10,10,10,0.18)] hover:bg-primary-soft hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_10px_24px_-10px_rgba(10,10,10,0.45)] hover:-translate-y-px',
+  secondary: 'bg-surface text-fg border border-line shadow-card hover:border-muted/40 hover:bg-elevated',
   ghost: 'text-muted hover:text-fg hover:bg-elevated',
-  danger: 'bg-danger/10 text-danger border border-danger/30 hover:bg-danger/20',
-  outline: 'border border-line text-fg hover:bg-elevated',
+  danger: 'bg-danger/10 text-danger border border-danger/25 hover:bg-danger/15',
+  outline: 'border border-line text-fg bg-surface/60 hover:bg-elevated hover:border-muted/40',
 };
 
 const BUTTON_SIZES: Record<ButtonSize, string> = {
@@ -65,7 +117,7 @@ export function Button({ variant = 'secondary', size = 'md', loading, icon, clas
 /* ---------------------------------- inputs --------------------------------- */
 
 const FIELD_BASE =
-  'w-full rounded-lg border border-line bg-[#FFFFFF] px-3 text-sm text-fg placeholder:text-muted/60 transition-colors focus:border-primary/60 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60';
+  'w-full rounded-xl border border-line bg-surface px-3.5 text-sm text-fg shadow-[inset_0_1px_2px_rgba(10,10,10,0.03)] placeholder:text-muted/55 transition-all duration-200 hover:border-muted/40 focus:border-primary/70 focus:outline-none focus:ring-4 focus:ring-primary/10 disabled:opacity-60';
 
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input className={cn(FIELD_BASE, 'h-10', className)} {...rest} />;
@@ -77,7 +129,7 @@ export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
 
 export function Select({ className, children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select className={cn(FIELD_BASE, 'h-10 appearance-none bg-[#FFFFFF] pr-8', className)} {...rest}>
+    <select className={cn(FIELD_BASE, 'h-10 appearance-none bg-surface pr-8', className)} {...rest}>
       {children}
     </select>
   );
@@ -145,14 +197,14 @@ export function Switch({
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={cn(
-          'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
-          checked ? 'border-primary/60 bg-primary/80' : 'border-line bg-elevated',
+          'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border shadow-inner transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
+          checked ? 'border-primary bg-primary' : 'border-line bg-elevated',
         )}
       >
         <span
           className={cn(
-            'absolute top-0.5 h-3.5 w-3.5 rounded-full transition-transform',
-            checked ? 'translate-x-[18px] bg-ink' : 'translate-x-0.5 bg-muted',
+            'absolute top-0.5 h-3.5 w-3.5 rounded-full shadow-sm transition-all duration-200',
+            checked ? 'translate-x-[18px] bg-on-primary' : 'translate-x-0.5 bg-muted',
           )}
         />
       </button>
@@ -169,7 +221,7 @@ export function Switch({
 /* ---------------------------------- surface -------------------------------- */
 
 export function Card({ className, children }: { className?: string; children: ReactNode }) {
-  return <section className={cn('rounded-xl border border-line bg-surface', className)}>{children}</section>;
+  return <section className={cn('rounded-2xl border border-line bg-surface shadow-card', className)}>{children}</section>;
 }
 
 export function CardHeader({
@@ -186,7 +238,7 @@ export function CardHeader({
   return (
     <div className={cn('flex flex-wrap items-start justify-between gap-3 border-b border-line px-5 py-4', className)}>
       <div className="min-w-0">
-        <h3 className="text-[15px] font-semibold text-fg">{title}</h3>
+        <h3 className="text-[15px] font-semibold tracking-tight text-fg">{title}</h3>
         {description ? <p className="mt-1 max-w-2xl text-[13px] leading-relaxed text-muted">{description}</p> : null}
       </div>
       {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
@@ -236,12 +288,19 @@ export function statusTone(status?: string | null): BadgeTone {
     case 'pending':
     case 'pending_approval':
     case 'awaiting_approval':
+    case 'waiting_for_approval':
+    case 'waiting_for_user':
+    case 'queued':
+    case 'expired':
       return 'warning';
     case 'error':
     case 'failed':
     case 'suspended':
     case 'denied':
     case 'timeout':
+    case 'timed_out':
+    case 'cancelled':
+    case 'revoked':
       return 'danger';
     default:
       return 'neutral';
@@ -260,7 +319,7 @@ export function Table({ children, className }: { children: ReactNode; className?
 
 export function Th({ children, className }: { children?: ReactNode; className?: string }) {
   return (
-    <th className={cn('border-b border-line px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted', className)}>
+    <th className={cn('border-b border-line bg-canvas/70 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted', className)}>
       {children}
     </th>
   );
@@ -269,6 +328,8 @@ export function Th({ children, className }: { children?: ReactNode; className?: 
 export function Td({ children, className }: { children?: ReactNode; className?: string }) {
   return <td className={cn('border-b border-line/60 px-4 py-3 align-middle text-[13px] text-fg', className)}>{children}</td>;
 }
+
+/* Row hover is enabled by adding `group-hover` utilities on parents; cells stay quiet by default. */
 
 /* ----------------------------------- modal --------------------------------- */
 
@@ -307,12 +368,12 @@ export function Modal({
   const width = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl', xl: 'max-w-5xl' }[size];
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 py-10 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-primary/25 p-4 py-10 backdrop-blur-md animate-scale-in">
       <div
         role="dialog"
         aria-modal="true"
         aria-label={typeof title === 'string' ? title : 'Dialog'}
-        className={cn('w-full animate-fade-up rounded-xl border border-line bg-surface shadow-2xl', width)}
+        className={cn('w-full rounded-2xl border border-line bg-surface shadow-pop', width)}
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
           <div>
@@ -390,15 +451,15 @@ export function Tabs<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={cn('flex flex-wrap gap-1 rounded-lg border border-line bg-surface p-1', className)}>
+    <div className={cn('flex flex-wrap gap-1 rounded-full border border-line bg-surface p-1 shadow-card', className)}>
       {tabs.map((tab) => (
         <button
           key={tab.id}
           type="button"
           onClick={() => onChange(tab.id)}
           className={cn(
-            'flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors',
-            value === tab.id ? 'bg-elevated text-fg' : 'text-muted hover:text-fg',
+            'flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-all duration-200',
+            value === tab.id ? 'bg-primary text-on-primary shadow-sm' : 'text-muted hover:bg-elevated hover:text-fg',
           )}
         >
           {tab.label}
@@ -426,9 +487,9 @@ export function FullPageLoader({ label = 'Loading' }: { label?: string }) {
 
 export function LoadingBlock({ lines = 3, className }: { lines?: number; className?: string }) {
   return (
-    <div className={cn('space-y-2.5', className)}>
+    <div className={cn('space-y-2.5', className)} aria-busy="true">
       {Array.from({ length: lines }).map((_, index) => (
-        <div key={index} className="h-3 animate-pulse rounded bg-elevated" style={{ width: `${90 - index * 12}%` }} />
+        <div key={index} className="h-3 animate-shimmer rounded-full" style={{ width: `${90 - index * 12}%` }} />
       ))}
     </div>
   );
@@ -450,7 +511,7 @@ export function EmptyState({
   return (
     <div className={cn('flex flex-col items-center justify-center px-6 py-14 text-center', className)}>
       {icon ? (
-        <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-elevated text-primary">
+        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-elevated text-primary shadow-card">
           {icon}
         </div>
       ) : null}
@@ -497,7 +558,7 @@ export function PageHeader({
   return (
     <div className={cn('flex flex-wrap items-end justify-between gap-4', className)}>
       <div className="min-w-0">
-        {eyebrow ? <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-primary/80">{eyebrow}</div> : null}
+        {eyebrow ? <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted">{eyebrow}</div> : null}
         <h1 className="text-2xl font-semibold tracking-tight text-fg">{title}</h1>
         {description ? <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-muted">{description}</p> : null}
       </div>
@@ -522,7 +583,7 @@ export function StatCard({
   className?: string;
 }) {
   return (
-    <div className={cn('rounded-xl border border-line bg-surface p-4', className)}>
+    <div className={cn('rounded-2xl border border-line bg-surface p-4 shadow-card transition-all duration-200 hover:shadow-lift hover:-translate-y-px', className)}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[12px] font-medium uppercase tracking-wide text-muted">{label}</span>
         {icon ? <span className="text-muted">{icon}</span> : null}
@@ -536,15 +597,15 @@ export function StatCard({
   );
 }
 
-export function ProgressBar({ value, max, tone = 'primary' }: { value: number; max: number | null; tone?: 'primary' | 'warning' }) {
+export function ProgressBar({ value, max, tone = 'primary', className }: { value: number; max: number | null; tone?: 'primary' | 'warning'; className?: string }) {
   if (max === null) {
-    return <div className="h-1.5 w-full rounded-full bg-elevated" />;
+    return <div className={cn('h-1.5 w-full rounded-full bg-elevated', className)} />;
   }
   const percent = max > 0 ? Math.min(100, Math.round((value / max) * 100)) : 0;
   return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
+    <div className={cn('h-1.5 w-full overflow-hidden rounded-full bg-elevated shadow-inner', className)}>
       <div
-        className={cn('h-full rounded-full transition-all', tone === 'warning' ? 'bg-warning' : 'bg-primary')}
+        className={cn('h-full rounded-full transition-all duration-500 ease-out', tone === 'warning' ? 'bg-warning' : 'bg-primary')}
         style={{ width: `${percent}%` }}
       />
     </div>
@@ -564,9 +625,9 @@ export function Avatar({ name, color, size = 36 }: { name: string; color?: strin
       style={{
         width: size,
         height: size,
-        borderColor: `${color ?? '#111111'}44`,
-        background: `${color ?? '#111111'}18`,
-        color: color ?? '#111111',
+        borderColor: color ? `${color}44` : 'var(--color-line)',
+        background: color ? `${color}18` : 'var(--color-elevated)',
+        color: color ?? 'var(--color-fg)',
         fontSize: size * 0.36,
       }}
     >
@@ -587,7 +648,7 @@ export function CodeBlock({ code, label, className }: { code: string; label?: st
     }
   };
   return (
-    <div className={cn('overflow-hidden rounded-lg border border-line bg-[#FFFFFF]', className)}>
+    <div className={cn('overflow-hidden rounded-lg border border-line bg-surface', className)}>
       <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-1.5">
         <span className="truncate font-mono text-[11px] text-muted">{label ?? 'code'}</span>
         <button
@@ -633,9 +694,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             className={cn(
               'pointer-events-auto animate-fade-up rounded-lg border px-4 py-3 shadow-xl backdrop-blur',
               toast.tone === 'error'
-                ? 'border-danger/40 bg-[#FFFFFF]/95'
+                ? 'border-danger/40 bg-surface/95'
                 : toast.tone === 'success'
-                  ? 'border-primary/30 bg-[#FFFFFF]/95'
+                  ? 'border-primary/30 bg-surface/95'
                   : 'border-line bg-surface/95',
             )}
           >

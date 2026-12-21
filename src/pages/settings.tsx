@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, KeyRound, LogOut, Save, ShieldCheck, ShieldAlert, User } from 'lucide-react';
 import { api, formatDateTime } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { EmailVerificationBanner, SecuritySettings } from './security';
 import {
   Badge,
   Button,
@@ -95,6 +96,8 @@ export default function SettingsPage() {
   return (
     <div className="space-y-5">
       <PageHeader title="Settings" description="Workspace, profile and account security for this workspace." />
+
+      <EmailVerificationBanner />
 
       <Tabs value={tab} onChange={setTab} tabs={tabs} />
 
@@ -262,14 +265,16 @@ export default function SettingsPage() {
               <div className={cn('mt-2 flex items-start gap-2 rounded-lg border border-line bg-elevated/50 px-3 py-2 text-[11.5px]')}>
                 <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>
-                  Email verification and self-service password reset require an email provider, which is not configured on this
-                  platform. Until then, contact your workspace owner to reset access.
+                  Sign-ins are protected against repeated failures, and every new device or location is flagged in your sign-in
+                  activity. Enable two-factor authentication above for the strongest protection.
                 </span>
               </div>
             </CardBody>
           </Card>
         </div>
       ) : null}
+
+      {tab === 'security' ? <SecuritySettings /> : null}
 
       {tab === 'audit' ? (
         <Card>

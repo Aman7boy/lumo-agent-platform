@@ -513,7 +513,7 @@ export async function getAgentRuntime(orgId: string, agentId: string): Promise<A
       ? (await q.query('SELECT * FROM ai_providers WHERE id = $1', [agent.ai_provider_id])).rows[0] ?? null
       : null;
     const tools = await q.query(
-      `SELECT t.id AS tool_id, t.key, t.name, t.description, t.kind, t.schema, t.config,
+      `SELECT t.id AS tool_id, t.key, t.name, t.description, t.kind, t.schema, t.config, t.integration_id,
               COALESCE(at.requires_approval, t.requires_approval) AS requires_approval, at.enabled
        FROM agent_tools at JOIN tools t ON t.id = at.tool_id
        WHERE at.agent_id = $1 AND at.enabled AND t.is_enabled`,
@@ -527,17 +527,23 @@ export async function getAgentRuntime(orgId: string, agentId: string): Promise<A
     return {
       agent,
       provider,
-      tools: tools.rows.map((row: any) => ({
-        id: row.key,
-        toolId: row.tool_id,
-        key: row.key,
-        name: row.name,
-        description: row.description,
-        kind: row.kind,
-        schema: row.schema,
-        config: row.config,
-        requiresApproval: Boolean(row.requires_approval),
-      })),
+      tools: tools.rows.map((row: any) => {
+        // Agents never receive a connection id. The runtime config names
+        // only the workspace integration and the action; the gateway
+        // resolves the workspace-owned connection at call time.
+        const { credentialId: _hidden, ...safeConfig } = (row.config ?? {}) as Record<string, any>;
+        return {
+          id: row.key,
+          toolId: row.tool_id,
+          key: row.key,
+          name: row.name,
+          description: row.description,
+          kind: row.kind,
+          schema: row.schema,
+          config: { ...safeConfig, integrationId: safeConfig.integrationId ?? row.integration_id ?? undefined },
+          requiresApproval: Boolean(row.requires_approval),
+        };
+      }),
       knowledgeIds,
     };
   });

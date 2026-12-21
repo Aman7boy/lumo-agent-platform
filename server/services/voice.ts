@@ -5,6 +5,9 @@ import { requestBinary, requestJson } from '../lib/http.js';
 import { assertSafeUrl } from '../lib/ssrf.js';
 import { recordAudit } from '../lib/audit.js';
 import { recordUsage } from './usage.js';
+import { tryResolveRuntimeProvider } from './configuration.js';
+import { synthesizeWithProvider } from './configuration-adapters.js';
+import { resolveVoiceProcessingLimits } from './stt.js';
 
 export type VoiceKind = 'elevenlabs' | 'openai' | 'google' | 'deepgram' | 'cartesia' | 'custom';
 
@@ -312,13 +315,23 @@ export async function synthesiseForAgent(orgId: string, agentId: string, text: s
     return rows[0] ?? null;
   });
   if (!agent) throw ApiError.notFound('Agent not found');
+  let audio: { buffer: Buffer; contentType: string };
+  let providerLabel: string;
   if (!agent.voice_provider_id || !agent.voice_id) {
-    throw ApiError.badRequest('This agent has no voice configured. Add a voice provider and voice in the agent builder.');
+    // Universal configuration fallback: default active, tested TTS provider.
+    const configured = await tryResolveRuntimeProvider(orgId, 'tts');
+    if (!configured) {
+      throw ApiError.badRequest('This agent has no voice configured. Add a voice in the agent builder or configure a TTS provider in Service configuration.');
+    }
+    audio = await synthesizeWithProvider(configured, text.slice(0, 4000), agent.voice_settings ?? {});
+    providerLabel = `configured:${configured.adapter}`;
+  } else {
+    const runtime = await loadVoiceRuntime(orgId, agent.voice_provider_id, agent.voice_id, agent.voice_settings ?? {});
+    audio = await synthesise(runtime, text.slice(0, 4000));
+    providerLabel = runtime.kind;
   }
-  const runtime = await loadVoiceRuntime(orgId, agent.voice_provider_id, agent.voice_id, agent.voice_settings ?? {});
-  const audio = await synthesise(runtime, text.slice(0, 4000));
   await withTenant({ orgId }, async (q) => {
-    await recordUsage(q, { orgId, agentId, kind: 'voice_chars', quantity: text.length, metadata: { provider: runtime.kind } });
+    await recordUsage(q, { orgId, agentId, kind: 'voice_chars', quantity: text.length, metadata: { provider: providerLabel } });
   });
   return audio;
 }
@@ -332,6 +345,40 @@ export async function voiceUsage(orgId: string) {
     );
     return Number(rows[0]?.total ?? 0);
   });
+}
+
+/** Public voice status. No secret values are returned. */
+export async function voiceStatus(orgId: string) {
+  const [legacy, stt, tts, processing] = await Promise.all([
+    withTenant({ orgId }, async (q) =>
+      (await q.query<{ id: string; name: string; kind: string }>(
+        `SELECT id, name, kind FROM voice_providers WHERE (org_id = $1 OR org_id IS NULL) AND is_enabled = true ORDER BY is_system DESC, created_at`,
+        [orgId],
+      )).rows,
+    ),
+    tryResolveRuntimeProvider(orgId, 'stt'),
+    tryResolveRuntimeProvider(orgId, 'tts'),
+    tryResolveRuntimeProvider(orgId, 'voice_processing'),
+  ]);
+  const effectiveLimits = await resolveVoiceProcessingLimits(orgId);
+  return {
+    legacyVoiceProviders: legacy,
+    stt: stt ? { id: stt.id, name: stt.name, adapter: stt.adapter, operational: true } : null,
+    tts: tts ? { id: tts.id, name: tts.name, adapter: tts.adapter, operational: true } : null,
+    voiceProcessing: processing ? { id: processing.id, name: processing.name, config: processing.config, operational: true } : null,
+    effectiveLimits: {
+      configured: effectiveLimits.configured,
+      providerId: effectiveLimits.providerId,
+      providerName: effectiveLimits.providerName,
+      maxAudioMb: effectiveLimits.maxAudioMb,
+      maxAudioBytes: effectiveLimits.maxAudioBytes,
+      maxDurationSeconds: effectiveLimits.maxDurationSeconds,
+      retries: effectiveLimits.retries,
+      inputFormat: effectiveLimits.inputFormat,
+      transcriptionLanguage: effectiveLimits.transcriptionLanguage,
+    },
+    hardLimits: { maxAudioBytes: 25 * 1024 * 1024, maxDurationSeconds: 300 },
+  };
 }
 
 export async function voiceProviderOptions(orgId: string) {

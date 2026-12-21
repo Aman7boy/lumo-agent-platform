@@ -126,6 +126,9 @@ export default function AdminPage() {
   const queryClient = useQueryClient();
   const { push } = useToast();
   const [search, setSearch] = useState('');
+  const [orgStatus, setOrgStatus] = useState('');
+  const [orgSort, setOrgSort] = useState<'created_at' | 'name' | 'tokens_month' | 'agents'>('created_at');
+  const [orgPage, setOrgPage] = useState(1);
   const [planOpen, setPlanOpen] = useState(false);
   const [providerOpen, setProviderOpen] = useState(false);
   const [confirm, setConfirm] = useState<{ label: string; description: string; run: () => void } | null>(null);
@@ -133,9 +136,14 @@ export default function AdminPage() {
   const isAdmin = Boolean(me?.user?.isPlatformAdmin);
 
   const stats = useQuery<Stats>({ queryKey: ['admin-stats'], queryFn: () => api('/admin/stats'), enabled: isAdmin && section === '' });
-  const orgs = useQuery<{ organizations: OrgRow[] }>({
-    queryKey: ['admin-orgs', search],
-    queryFn: () => api(`/admin/organizations${search ? `?search=${encodeURIComponent(search)}` : ''}`),
+  const orgs = useQuery<{ organizations: OrgRow[]; total: number; page: number; totalPages: number }>({
+    queryKey: ['admin-orgs', search, orgStatus, orgSort, orgPage],
+    queryFn: () => {
+      const params = new URLSearchParams({ page: String(orgPage), perPage: '10', sort: orgSort, direction: 'desc' });
+      if (search.trim()) params.set('search', search.trim());
+      if (orgStatus) params.set('status', orgStatus);
+      return api(`/admin/organizations?${params.toString()}`);
+    },
     enabled: isAdmin && section === 'organizations',
   });
   const users = useQuery<{ users: UserRow[] }>({
@@ -406,9 +414,37 @@ export default function AdminPage() {
             title="Workspaces"
             description="Suspend a workspace to block access, or reassign its plan."
             action={
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search workspaces…" className="h-9 w-60 pl-9" />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <Input
+                    value={search}
+                    onChange={(event) => {
+                      setSearch(event.target.value);
+                      setOrgPage(1);
+                    }}
+                    placeholder="Search workspaces…"
+                    className="h-9 w-56 pl-9"
+                  />
+                </div>
+                <Select
+                  value={orgStatus}
+                  onChange={(event) => {
+                    setOrgStatus(event.target.value);
+                    setOrgPage(1);
+                  }}
+                  className="h-9 w-32"
+                >
+                  <option value="">All statuses</option>
+                  <option value="active">Active</option>
+                  <option value="suspended">Suspended</option>
+                </Select>
+                <Select value={orgSort} onChange={(event) => setOrgSort(event.target.value as typeof orgSort)} className="h-9 w-36">
+                  <option value="created_at">Newest first</option>
+                  <option value="name">Name</option>
+                  <option value="tokens_month">Tokens this month</option>
+                  <option value="agents">Agent count</option>
+                </Select>
               </div>
             }
           />
@@ -433,7 +469,9 @@ export default function AdminPage() {
                   {(orgs.data?.organizations ?? []).map((org) => (
                     <tr key={org.id}>
                       <Td>
-                        <p className="text-[13px] font-medium text-fg">{org.name}</p>
+                        <a href={`/app/admin/organizations/${org.id}`} className="text-[13px] font-medium text-fg hover:underline">
+                          {org.name}
+                        </a>
                         <p className="font-mono text-[11px] text-muted">{org.slug}</p>
                       </Td>
                       <Td className="text-muted">
@@ -483,6 +521,26 @@ export default function AdminPage() {
               </Table>
             )}
           </CardBody>
+          {(orgs.data?.totalPages ?? 1) > 1 || (orgs.data?.total ?? 0) > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3 text-[12px] text-muted">
+              <span>
+                {orgs.data?.total ?? 0} workspaces · page {orgs.data?.page ?? 1} of {orgs.data?.totalPages ?? 1}
+              </span>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={orgPage <= 1} onClick={() => setOrgPage(orgPage - 1)}>
+                  Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={orgPage >= (orgs.data?.totalPages ?? 1)}
+                  onClick={() => setOrgPage(orgPage + 1)}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          ) : null}
         </Card>
       ) : null}
 

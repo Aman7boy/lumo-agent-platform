@@ -5,13 +5,12 @@ import { requireAuth, requireOrg, requirePermission } from '../middleware/auth.j
 import { createTool, deleteTool, listTools, testHttpTool, updateTool } from '../services/tools.js';
 import { pendingApprovals, resumeAfterApproval, toolExecutionLog } from '../services/chat.js';
 import {
-  deleteCredential,
-  integrationOperations,
-  listCatalog,
-  saveCredentials,
-  testCredential,
+
+
+
+
+
 } from '../services/integrations.js';
-import { emitEvent } from '../services/webhooks.js';
 
 export const toolsRouter = Router();
 toolsRouter.use(requireAuth, requireOrg);
@@ -109,59 +108,5 @@ toolsRouter.post(
   asyncHandler(async (req, res) => {
     const result = await resumeAfterApproval(req.auth.orgId!, req.params.id, false, req.auth.user!.id);
     res.json(result);
-  }),
-);
-
-export const integrationsRouter = Router();
-integrationsRouter.use(requireAuth, requireOrg);
-
-integrationsRouter.get(
-  '/',
-  requirePermission('integration.read'),
-  asyncHandler(async (req, res) => {
-    const catalog = await listCatalog(req.auth.orgId!);
-    res.json({
-      integrations: catalog.map((item) => ({ ...item, operations: integrationOperations(item.id) })),
-    });
-  }),
-);
-
-integrationsRouter.post(
-  '/:id/credentials',
-  requirePermission('integration.write'),
-  asyncHandler(async (req, res) => {
-    const input = z
-      .object({
-        name: z.string().max(60).optional(),
-        credentials: z.record(z.string(), z.string()),
-      })
-      .parse(req.body);
-    const saved = await saveCredentials(
-      req.auth.orgId!,
-      req.auth.user!.id,
-      req.params.id,
-      input.name ?? 'default',
-      input.credentials,
-    );
-    res.status(201).json(saved);
-  }),
-);
-
-integrationsRouter.post(
-  '/credentials/:id/test',
-  requirePermission('integration.write'),
-  asyncHandler(async (req, res) => {
-    const result = await testCredential(req.auth.orgId!, req.auth.user!.id, req.params.id);
-    res.status(result.ok ? 200 : 502).json(result);
-  }),
-);
-
-integrationsRouter.delete(
-  '/credentials/:id',
-  requirePermission('integration.write'),
-  asyncHandler(async (req, res) => {
-    await deleteCredential(req.auth.orgId!, req.auth.user!.id, req.params.id);
-    await emitEvent(req.auth.orgId!, 'integration.disconnected', { credentialId: req.params.id });
-    res.json({ ok: true });
   }),
 );

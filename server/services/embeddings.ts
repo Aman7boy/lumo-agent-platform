@@ -3,6 +3,8 @@ import { requestJson } from '../lib/http.js';
 import { ApiError } from '../lib/errors.js';
 import { configFromRow } from './ai/index.js';
 import { resolveEmbeddingModel } from './providers.js';
+import { tryResolveRuntimeProvider } from './configuration.js';
+import { embedWithProvider } from './configuration-adapters.js';
 
 export interface EmbeddingResult {
   vectors: number[][];
@@ -74,6 +76,20 @@ export async function embedTexts(orgId: string, texts: string[]): Promise<Embedd
   if (!texts.length) return { vectors: [], tokens: 0, source: 'none' };
   const configured = await resolveEmbeddingModel(orgId);
   if (!configured) {
+    // Universal configuration: use the default active, tested embedding provider.
+    const runtime = await tryResolveRuntimeProvider(orgId, 'embeddings');
+    if (runtime) {
+      try {
+        const result = await embedWithProvider(runtime, texts);
+        return {
+          vectors: result.vectors.map((vector) => normaliseDimension(vector)),
+          tokens: result.tokens,
+          source: `${runtime.name}:${String(runtime.config.modelId ?? '')}`,
+        };
+      } catch (error) {
+        throw ApiError.upstream(`Embedding provider failed: ${(error as Error).message}`);
+      }
+    }
     return {
       vectors: texts.map((text) => localEmbedding(text)),
       tokens: texts.reduce((sum, text) => sum + estimateTokens(text), 0),

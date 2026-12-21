@@ -4,6 +4,20 @@ import { ApiError } from '../lib/errors.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
 import { brandName } from '../../shared/brand.js';
+import { recordAudit } from '../lib/audit.js';
+import {
+  clearFailedLogins,
+  consumePasswordReset,
+  createEmailVerification,
+  createPasswordReset,
+  detectLoginAnomaly,
+  getSecurityPolicy,
+  LOGIN_LOCK_MINUTES,
+  recordLoginAttempt,
+  recordSecurityEvent,
+  registerFailedLogin,
+  validatePasswordReset,
+} from './security.js';
 
 export interface UserRow {
   id: string;
@@ -11,8 +25,26 @@ export interface UserRow {
   password_hash: string;
   name: string;
   is_platform_admin: boolean;
+  is_platform_owner: boolean;
+  email_verified_at: string | null;
+  mfa_enabled: boolean;
   status: string;
+  failed_login_count: number;
+  locked_until: string | null;
   created_at: string;
+}
+
+export interface ResolvedSession {
+  user: SessionUser;
+  sessionId: string;
+  /** ISO time the session token was issued (created_at). */
+  createdAt: string;
+  /** ISO time the session token expires. */
+  expiresAt: string;
+  /** Seconds since issue, for age logging. */
+  tokenAgeSeconds: number;
+  /** True when the server slid expiry forward during this resolve. */
+  renewed: boolean;
 }
 
 export interface SessionUser {
@@ -20,6 +52,9 @@ export interface SessionUser {
   email: string;
   name: string;
   isPlatformAdmin: boolean;
+  isPlatformOwner: boolean;
+  emailVerified: boolean;
+  mfaEnabled: boolean;
   status: string;
 }
 
@@ -37,104 +72,199 @@ export async function registerUser(input: {
 
   const settings = await getPlatformSettings();
   if (settings.signupEnabled === false) {
-    throw ApiError.forbidden('Sign-ups are currently disabled on this platform');
+    throw ApiError.forbidden('Sign-ups are currently disabled on this platform.', 'signup_disabled');
   }
 
-  const existing = await dbOne<{ id: string }>('SELECT id FROM users WHERE email = $1', [email]);
+  const existing = await dbOne<{ id: string }>('SELECT id FROM users WHERE lower(email) = $1', [email]);
   if (existing) throw ApiError.conflict('An account with that email already exists');
 
   const passwordHash = await hashPassword(input.password);
-  return withTransaction(async (q) => {
+  // Public registration NEVER grants platform privileges, even when the email
+  // matches PLATFORM_OWNER_EMAIL. Owner status is conferred exclusively by the
+  // explicit, server-side bootstrap procedure (CLI or one-time setup), never
+  // by a signup payload, header, URL or browser state.
+  const user = await withTransaction(async (q) => {
     const { rows } = await q.query<UserRow>(
-      `INSERT INTO users (email, password_hash, name) VALUES ($1, $2, $3) RETURNING *`,
+      `INSERT INTO users (email, password_hash, name, is_platform_admin, is_platform_owner)
+       VALUES ($1, $2, $3, false, false) RETURNING *`,
       [email, passwordHash, input.name.trim()],
     );
-    const user = rows[0]!;
-    // First registered account becomes the platform administrator.
-    const { rows: countRows } = await q.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM users');
-    if ((countRows[0]?.count ?? 0) === 1) {
-      await q.query('UPDATE users SET is_platform_admin = true WHERE id = $1', [user.id]);
-      user.is_platform_admin = true;
-    }
-    // Send verification email (fire-and-forget; verification failure does not block signup)
-    void sendVerificationEmail(email, user.name ?? undefined);
-    return user;
+    return rows[0]!;
   });
-}
 
-export async function authenticate(email: string, password: string): Promise<UserRow> {
-  const user = await dbOne<UserRow>('SELECT * FROM users WHERE email = $1', [email.trim().toLowerCase()]);
-  if (!user) {
-    // Constant-ish work to avoid user enumeration through timing.
-    await verifyPassword(password, 'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA');
-    throw ApiError.unauthorized('Invalid email or password');
-  }
-  const valid = await verifyPassword(password, user.password_hash);
-  if (!valid) throw ApiError.unauthorized('Invalid email or password');
-  if (user.status !== 'active') throw ApiError.forbidden('This account has been suspended');
+  // Every new account starts unverified and with no platform privileges. An
+  // administrator is only ever created by the explicit owner bootstrap.
+  await createEmailVerification({ id: user.id, email, name: user.name }).catch((error) =>
+    logger.warn('verification email could not be sent', { error: (error as Error).message }),
+  );
+  await recordSecurityEvent({ userId: user.id, type: 'account.created', severity: 'info' });
   return user;
 }
 
-export async function createSession(userId: string, ip: string | null, userAgent: string | null): Promise<string> {
+/**
+ * Verifies credentials, enforcing lockout after repeated failures. Returns the
+ * user row (which still needs an MFA step when `mfa_enabled` is true).
+ */
+export async function authenticate(
+  email: string,
+  password: string,
+  context: { ip?: string | null; userAgent?: string | null } = {},
+): Promise<UserRow> {
+  const cleanEmail = email.trim().toLowerCase();
+  const user = await dbOne<UserRow>('SELECT * FROM users WHERE lower(email) = $1', [cleanEmail]);
+  if (!user) {
+    // Constant-ish work to avoid user enumeration through timing.
+    await verifyPassword(password, 'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA');
+    await recordLoginAttempt({ email: cleanEmail, ip: context.ip ?? null, userAgent: context.userAgent ?? null, success: false, reason: 'unknown_account' });
+    throw ApiError.unauthorized('Invalid email or password');
+  }
+
+  if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+    await recordLoginAttempt({ email: cleanEmail, userId: user.id, ip: context.ip ?? null, userAgent: context.userAgent ?? null, success: false, reason: 'locked' });
+    throw new ApiError(
+      429,
+      `Too many failed sign-in attempts. Try again in ${LOGIN_LOCK_MINUTES} minutes or reset your password.`,
+      'account_locked',
+    );
+  }
+
+  const valid = await verifyPassword(password, user.password_hash);
+  if (!valid) {
+    await recordLoginAttempt({ email: cleanEmail, userId: user.id, ip: context.ip ?? null, userAgent: context.userAgent ?? null, success: false, reason: 'bad_password' });
+    const { lockedUntil } = await registerFailedLogin(user.id);
+    if (lockedUntil) {
+      throw new ApiError(
+        429,
+        `Too many failed sign-in attempts. This account is locked for ${LOGIN_LOCK_MINUTES} minutes.`,
+        'account_locked',
+      );
+    }
+    throw ApiError.unauthorized('Invalid email or password');
+  }
+  if (user.status !== 'active') {
+    await recordLoginAttempt({ email: cleanEmail, userId: user.id, ip: context.ip ?? null, userAgent: context.userAgent ?? null, success: false, reason: 'suspended' });
+    throw ApiError.forbidden('This account has been suspended.', 'account_suspended');
+  }
+  return user;
+}
+
+/** Runs after a successful credential (and MFA) check. */
+export async function completeLogin(
+  user: UserRow,
+  context: { ip?: string | null; userAgent?: string | null },
+): Promise<void> {
+  await clearFailedLogins(user.id, context.ip ?? null);
+  await recordLoginAttempt({
+    email: user.email,
+    userId: user.id,
+    ip: context.ip ?? null,
+    userAgent: context.userAgent ?? null,
+    success: true,
+  });
+  const anomaly = await detectLoginAnomaly(user.id, context.ip ?? null, context.userAgent ?? null);
+  if (anomaly) {
+    await recordSecurityEvent({
+      userId: user.id,
+      type: `login.${anomaly}`,
+      severity: 'warning',
+      metadata: { userAgent: (context.userAgent ?? '').slice(0, 200) },
+      ip: context.ip ?? null,
+    });
+  }
+}
+
+export async function createSession(
+  userId: string,
+  ip: string | null,
+  userAgent: string | null,
+  options: { mfaVerified?: boolean } = {},
+): Promise<string> {
   const token = randomToken(32);
   const expiresAt = new Date(Date.now() + config.sessionTtlDays * 24 * 60 * 60 * 1000);
   await dbQuery(
-    `INSERT INTO sessions (user_id, token_hash, ip, user_agent, expires_at) VALUES ($1, $2, $3, $4, $5)`,
-    [userId, sha256(token), ip, userAgent, expiresAt.toISOString()],
+    `INSERT INTO sessions (user_id, token_hash, ip, user_agent, expires_at, mfa_verified) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [userId, sha256(token), ip, userAgent, expiresAt.toISOString(), Boolean(options.mfaVerified)],
   );
   await dbQuery('UPDATE users SET last_login_at = now() WHERE id = $1', [userId]);
   return token;
 }
 
-export async function resolveSession(token: string): Promise<{ user: SessionUser; sessionId: string } | null> {
+export async function resolveSession(token: string): Promise<ResolvedSession | null> {
   const row = await dbOne<{
     session_id: string;
     user_id: string;
+    created_at: string;
+    expires_at: string;
     email: string;
     name: string;
     is_platform_admin: boolean;
+    is_platform_owner: boolean;
+    email_verified_at: string | null;
+    mfa_enabled: boolean;
     status: string;
   }>(
-    `SELECT s.id AS session_id, u.id AS user_id, u.email, u.name, u.is_platform_admin, u.status
+    `SELECT s.id AS session_id, u.id AS user_id, s.created_at, s.expires_at, u.email, u.name, u.is_platform_admin, u.is_platform_owner,
+            u.email_verified_at, u.mfa_enabled, u.status, s.last_seen_at
      FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.expires_at > now()`,
+     WHERE s.token_hash = $1 AND s.expires_at > now() AND s.revoked_at IS NULL`,
     [sha256(token)],
   );
   if (!row) return null;
   if (row.status !== 'active') return null;
+  // Sliding renewal (the opaque-cookie equivalent of automatic refresh):
+  // a live session that is past half its life gets a fresh full TTL, so an
+  // active user never hits a hard expiry mid-work. The token value is
+  // unchanged; only expires_at moves. This is the correct model for this
+  // stack — there is no short JWT to refresh and no refresh-token rotation.
+  const now = Date.now();
+  const createdMs = new Date(row.created_at).getTime();
+  const expiresMs = new Date(row.expires_at).getTime();
+  const ttlMs = config.sessionTtlDays * 24 * 60 * 60 * 1000;
+  let renewed = false;
+  if (expiresMs - now < ttlMs / 2 && createdMs > 0) {
+    const fresh = new Date(now + ttlMs).toISOString();
+    void dbQuery('UPDATE sessions SET expires_at = $1 WHERE id = $2', [fresh, row.session_id]).catch(() => {});
+    renewed = true;
+  }
+  // Cheap liveness stamp so session lists show real activity. Only writes when
+  // the previous stamp is old, keeping the hot path read-mostly.
+  void dbQuery(
+    `UPDATE sessions SET last_seen_at = now() WHERE id = $1 AND last_seen_at < now() - interval '5 minutes'`,
+    [row.session_id],
+  ).catch(() => {});
   return {
     sessionId: row.session_id,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    tokenAgeSeconds: Math.max(0, Math.floor((now - createdMs) / 1000)),
+    renewed,
     user: {
       id: row.user_id,
       email: row.email,
       name: row.name,
       isPlatformAdmin: row.is_platform_admin,
+      isPlatformOwner: row.is_platform_owner,
+      emailVerified: Boolean(row.email_verified_at),
+      mfaEnabled: row.mfa_enabled,
       status: row.status,
     },
   };
 }
 
 export async function destroySession(token: string): Promise<void> {
-  await dbQuery('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
+  await dbQuery('UPDATE sessions SET revoked_at = now() WHERE token_hash = $1', [sha256(token)]);
 }
 
 export async function purgeExpiredSessions(): Promise<number> {
-  const { rowCount } = await dbQuery('DELETE FROM sessions WHERE expires_at < now()');
+  const { rowCount } = await dbQuery('DELETE FROM sessions WHERE expires_at < now() OR revoked_at IS NOT NULL');
   return rowCount;
 }
 
+/** Backwards-compatible helper used by older call sites. */
 export async function sendVerificationEmail(to: string, name: string | undefined): Promise<void> {
-  const { configured, sendEmail } = await import('../lib/email.js');
-  if (!configured) {
-    // Not configured: do not block signup; the UI will show 'not configured' state.
-    return;
-  }
-  const platformName = brandName((await getPlatformSettings()).platformName as string);
-  await sendEmail({
-    to,
-    subject: `Verify your email · ${platformName}`,
-    html: `<p>Hello ${name ?? ''},</p><p>Please click the button below to verify your email address.</p><p><a href="${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Verify email</a></p><p>Or copy this link: ${process.env.APP_URL}/auth/verify-email?token=PLACEHOLDER</p><p>— The ${platformName} team</p>`,
-  });
+  const user = await dbOne<{ id: string; email: string }>('SELECT id, email FROM users WHERE lower(email) = $1', [to.toLowerCase()]);
+  if (!user) return;
+  await createEmailVerification({ id: user.id, email: user.email, name });
 }
 
 export async function getEmailProviderStatus() {
@@ -154,33 +284,21 @@ export async function getPlatformSettings(): Promise<Record<string, any>> {
     // Platform identity only. Never sourced from a workspace, company or agent name.
     platformName: brandName(general.platformName),
     billing: out.billing ?? { paymentProvider: 'none', configured: false },
+    security: {
+      requireEmailVerification: Boolean(out.security?.requireEmailVerification),
+    },
   };
 }
 
 export async function forgotPassword(email: string): Promise<void> {
-  const { configured, sendEmail } = await import('../lib/email.js');
-  if (!configured) {
-    // Not configured: log but do not block the user.
-    logger.warn('email provider not configured; forgot password skipped');
-    return;
-  }
-  const platformName = brandName((await getPlatformSettings()).platformName as string);
-  await sendEmail({
-    to: email,
-    subject: `Password reset request · ${platformName}`,
-    html: `<p>You are receiving this email because a password reset was requested for your ${platformName} account.</p><p>Click the link below to set a new password:</p><p><a href="${process.env.APP_URL}/auth/reset-password?token=PLACEHOLDER" style="background:#000;color:#fff;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;">Reset password</a></p><p>If you did not request this, ignore this email.</p><p>— The ${platformName} team</p>`,
-  });
+  await createPasswordReset(email);
 }
 
 export async function resetPassword(token: string, newPassword: string): Promise<void> {
-  const { configured } = await import('../lib/email.js');
-  if (!configured) {
-    logger.warn('email provider not configured; reset password skipped');
-    return;
-  }
-  const hashedToken = (await import('../lib/crypto.js')).sha256(token);
-  await dbQuery('UPDATE users SET password_hash = $1 WHERE password_reset_token = $2 AND password_reset_expires > now()', [await hashPassword(newPassword), token]);
+  await consumePasswordReset(token, newPassword);
 }
+
+export { validatePasswordReset, getSecurityPolicy };
 
 export async function setPlatformSetting(key: string, value: Record<string, unknown>): Promise<void> {
   await dbQuery(

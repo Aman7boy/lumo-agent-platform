@@ -4,6 +4,7 @@ import { ApiError } from '../lib/errors.js';
 import { assertSafeUrl } from '../lib/ssrf.js';
 import { recordAudit } from '../lib/audit.js';
 import { createAdapter, configFromRow, type ProviderRow } from './ai/index.js';
+import { PROVIDER_CATALOG, getCatalogProvider, type CatalogProvider } from './ai/catalog.js';
 
 export interface ProviderInput {
   name: string;
@@ -13,7 +14,7 @@ export interface ProviderInput {
   extraHeaders?: Record<string, string>;
   timeoutMs?: number;
   capabilities?: string[];
-  models?: { modelId: string; displayName?: string; contextWindow?: number }[];
+  models?: { modelId: string; displayName?: string; contextWindow?: number; capabilities?: string[] }[];
 }
 
 const KINDS = ['openai', 'openai_compatible', 'anthropic', 'gemini', 'ollama'] as const;
@@ -35,6 +36,34 @@ export async function listProviders(orgId: string) {
   });
 }
 
+export async function getProviderFailoverChain(orgId: string, providerId: string): Promise<{ id: string; name: string; kind: string }[]> {
+  return withTenant({ orgId }, async (q) => {
+    const { rows } = await q.query(
+      `SELECT id, name, kind FROM ai_providers
+       WHERE org_id = $1 AND is_enabled = true AND id != $2
+       ORDER BY is_system ASC, created_at ASC`,
+      [orgId, providerId],
+    );
+    return rows.map((row: any) => ({ id: row.id, name: row.name, kind: row.kind }));
+  });
+}
+
+export async function getProviderHealthStatus(orgId: string, providerId: string): Promise<{ status: string; lastChecked: Date | null; error: string | null }> {
+  return withTenant({ orgId }, async (q) => {
+    const { rows } = await q.query(
+      `SELECT health_status, health_last_checked, last_test_error FROM ai_providers WHERE id = $1`,
+      [providerId],
+    );
+    const row = rows[0];
+    if (!row) return { status: 'unknown', lastChecked: null, error: 'Provider not found' };
+    return {
+      status: row.health_status,
+      lastChecked: row.health_last_checked,
+      error: row.last_test_error ?? null,
+    };
+  });
+}
+
 export async function listProviderModels(orgId: string, providerId: string) {
   return withTenant({ orgId }, async (q) => {
     const { rows } = await q.query(
@@ -50,11 +79,16 @@ async function upsertModels(q: Q, orgId: string | null, providerId: string, mode
   if (!models?.length) return;
   for (const model of models) {
     if (!model.modelId?.trim()) continue;
+    // ai_models.capabilities is NOT NULL. A caller that only knows the model id
+    // gets 'chat' instead of a failed insert. On conflict, a caller with no
+    // capabilities list leaves the saved value alone.
+    const capabilities = model.capabilities?.length ? model.capabilities : ['chat'];
     await q.query(
-      `INSERT INTO ai_models (org_id, provider_id, model_id, display_name, context_window, source)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO ai_models (org_id, provider_id, model_id, display_name, context_window, capabilities, source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (provider_id, model_id) DO UPDATE
          SET display_name = EXCLUDED.display_name, context_window = COALESCE(EXCLUDED.context_window, ai_models.context_window),
+             capabilities = CASE WHEN $8::boolean THEN EXCLUDED.capabilities ELSE ai_models.capabilities END,
              source = EXCLUDED.source`,
       [
         orgId,
@@ -62,7 +96,9 @@ async function upsertModels(q: Q, orgId: string | null, providerId: string, mode
         model.modelId.trim(),
         model.displayName?.trim() || model.modelId.trim(),
         model.contextWindow ?? null,
+        capabilities,
         source,
+        Boolean(model.capabilities?.length),
       ],
     );
   }
@@ -132,7 +168,7 @@ export async function updateProvider(
     );
     const provider = existing.rows[0];
     if (!provider) throw ApiError.notFound('Provider not found');
-    if (!scope.isSystem && provider.is_system) throw ApiError.forbidden('Platform providers are read-only');
+    if (!scope.isSystem && provider.is_system) throw ApiError.forbidden('Platform providers are read-only.', 'system_provider_readonly');
 
     let apiKeyEnc = provider.api_key_enc;
     let hint: string | null = null;
@@ -256,8 +292,119 @@ export async function testProvider(scope: { orgId: string | null; userId: string
   } catch (error) {
     const message = (error as Error).message;
     await update('error', message);
+    // Try failover if configured
+    const failoverRow = await withTenant({ orgId: scope.orgId! }, async (q) => {
+      const { rows } = await q.query(
+        `SELECT failover_to FROM ai_providers WHERE id = $1`,
+        [providerId],
+      );
+      return rows[0]?.failover_to;
+    });
+    if (failoverRow) {
+      return { ok: false, message, failover: await getProviderHealthStatus(scope.orgId!, failoverRow) };
+    }
     return { ok: false, message };
   }
+}
+
+/**
+ * Provider marketplace view: the curated catalog plus which entries this
+ * workspace has already connected. Entries with `implemented: false` are
+ * returned so the UI can show them honestly as unavailable — never as
+ * connectable.
+ */
+export async function listProviderCatalog(orgId: string): Promise<
+  (CatalogProvider & { configured: number; configuredProviderIds: string[]; modelCount: number })[ ]> {
+  const rows = await withTenant({ orgId }, async (q) => {
+    const { rows } = await q.query<{ id: string; kind: string; base_url: string | null }>(
+      `SELECT id, kind, base_url FROM ai_providers WHERE org_id = $1 OR org_id IS NULL`,
+      [orgId],
+    );
+    return rows;
+  });
+  return PROVIDER_CATALOG.map((entry) => {
+    const normalize = (value: string | null | undefined) => (value ?? '').replace(/\/+$/, '');
+    const matches = rows.filter((row) => {
+      if (row.kind !== entry.schema) return false;
+      if (!entry.baseUrl) return true;
+      // A manual provider may leave base_url empty and fall back to the
+      // adapter's default URL, which is the catalog URL for these kinds.
+      return normalize(row.base_url ?? entry.baseUrl) === normalize(entry.baseUrl);
+    });
+    return {
+      ...entry,
+      configured: matches.length,
+      configuredProviderIds: matches.map((row) => row.id),
+      modelCount: entry.models.length,
+    };
+  });
+}
+
+/**
+ * Creates a provider from a catalog entry. Only entries the catalog marks
+ * `implemented` may be created; anything else is rejected rather than saved as
+ * a non-working connection.
+ */
+export async function createProviderFromCatalog(
+  scope: { orgId: string; userId: string },
+  catalogId: string,
+  input: { name?: string; apiKey?: string | null; baseUrl?: string | null; extraHeaders?: Record<string, string>; models?: string[] },
+) {
+  const entry = getCatalogProvider(catalogId);
+  if (!entry) throw ApiError.badRequest('Unknown provider');
+  if (!entry.implemented) {
+    throw ApiError.badRequest(
+      `${entry.name} is not available yet: ${entry.unavailableReason ?? 'no adapter is implemented'}`,
+    );
+  }
+  const baseUrl = input.baseUrl?.trim() || entry.baseUrl;
+  if (!baseUrl) throw ApiError.badRequest(`${entry.name} needs an API endpoint URL`);
+  const requested = input.models?.length ? new Set(input.models) : null;
+  const models = entry.models
+    .filter((model) => !requested || requested.has(model.id))
+    .map((model) => ({
+      modelId: model.id,
+      displayName: model.name,
+      contextWindow: model.contextWindow,
+      capabilities: model.capabilities,
+    }));
+  return createProvider(scope, {
+    name: input.name?.trim() || entry.name,
+    kind: entry.schema,
+    baseUrl,
+    apiKey: input.apiKey ?? null,
+    extraHeaders: input.extraHeaders,
+    models,
+  });
+}
+
+export async function updateProviderHealthStatus(orgId: string, providerId: string, status: 'ok' | 'error', error?: string) {
+  const run = async (q: Q) => {
+    if (status === 'error') {
+      await q.query(
+        `UPDATE ai_providers SET
+           health_status = 'error',
+           health_last_checked = now(),
+           last_test_error = $2,
+           failure_count = failure_count + 1,
+           last_failure_at = now()
+         WHERE id = $1`,
+        [providerId, (error ?? '').slice(0, 500)],
+      );
+    } else {
+      await q.query(
+        `UPDATE ai_providers SET
+           health_status = 'ok',
+           health_last_checked = now(),
+           last_test_error = NULL,
+           failure_count = 0,
+           last_success_at = now()
+         WHERE id = $1`,
+        [providerId],
+      );
+    }
+  };
+  return withTenant({ orgId }, run);
 }
 
 export async function discoverModels(

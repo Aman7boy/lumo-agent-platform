@@ -18,7 +18,11 @@ async function publicApi<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.error?.message ?? `Request failed (${response.status})`);
+  if (!response.ok) {
+    const reason = data?.error?.reason ?? data?.error?.code;
+    const rid = data?.error?.requestId ? ` (ref ${data.error.requestId}${reason ? `, ${reason}` : ''})` : '';
+    throw new Error(`${data?.error?.message ?? `Request failed (${response.status})`}${rid}`);
+  }
   return data as T;
 }
 

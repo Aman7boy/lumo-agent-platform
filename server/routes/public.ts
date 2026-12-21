@@ -8,15 +8,27 @@ import { authenticateApiKey, requireScope } from '../middleware/auth.js';
 import { agentStream, runAgentTurn } from '../services/chat.js';
 import { createConversation, resolveExternalConversation } from '../services/conversations.js';
 import { getPublicDeployment, handleTelegramUpdate } from '../services/deployments.js';
+import { receiveWebhook } from '../services/telegram-center.js';
 import { findWorkflowByWebhookToken, queueWorkflowRun } from '../services/workflows.js';
 import { getPlatformSettings } from '../services/auth.js';
 import { listPublicPlans } from '../services/billing.js';
 import { withTenant } from '../db/index.js';
+import { assertOrgActive } from '../services/org-status.js';
 import { BRAND } from '../../shared/brand.js';
 
 export const publicRouter = Router();
 
 const publicLimit = rateLimit({ max: 30, windowMs: 60_000 });
+
+/** Public surfaces hide suspended workspaces behind a 404, never an explanation. */
+async function orgIsActiveSafe(orgId: string): Promise<boolean> {
+  try {
+    await assertOrgActive(orgId);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 publicRouter.get(
   '/platform',
@@ -64,6 +76,7 @@ publicRouter.post(
   asyncHandler(async (req, res) => {
     const deployment = await getPublicDeployment(req.params.key);
     if (!deployment || deployment.deployment.status !== 'active') throw ApiError.notFound('This agent link is not available');
+    if (!(await orgIsActiveSafe(deployment.agent.orgId))) throw ApiError.notFound('This agent link is not available');
     const conversationId = await createConversation(deployment.agent.orgId, {
       agentId: deployment.agent.id,
       channel: deployment.deployment.channel === 'widget' ? 'widget' : 'link',
@@ -79,6 +92,7 @@ publicRouter.post(
   asyncHandler(async (req, res) => {
     const deployment = await getPublicDeployment(req.params.key);
     if (!deployment || deployment.deployment.status !== 'active') throw ApiError.notFound('This agent link is not available');
+    if (!(await orgIsActiveSafe(deployment.agent.orgId))) throw ApiError.notFound('This agent link is not available');
     if (deployment.agent.status !== 'active' && deployment.agent.status !== 'draft') {
       throw ApiError.notFound('This agent is currently paused');
     }
@@ -143,11 +157,22 @@ publicRouter.post(
   }),
 );
 
+// Multi-tenant Integration Center webhook. One URL per registered bot, with
+// Telegram's secret header checked before any update is claimed.
+publicRouter.post(
+  '/telegram-center/:botId',
+  asyncHandler(async (req, res) => {
+    const secret = req.headers['x-telegram-bot-api-secret-token'];
+    if (typeof secret !== 'string' || !secret) throw ApiError.forbidden('Missing webhook secret.', 'webhook_secret_missing');
+    res.json(await receiveWebhook(req.params.botId, secret, req.body));
+  }),
+);
+
 publicRouter.post(
   '/telegram/:deploymentId',
   asyncHandler(async (req, res) => {
     const secret = req.headers['x-telegram-bot-api-secret-token'];
-    if (typeof secret !== 'string' || !secret) throw ApiError.forbidden('Missing webhook secret');
+    if (typeof secret !== 'string' || !secret) throw ApiError.forbidden('Missing webhook secret.', 'webhook_secret_missing');
     const result = await handleTelegramUpdate(req.params.deploymentId, secret, req.body);
     res.json(result);
   }),

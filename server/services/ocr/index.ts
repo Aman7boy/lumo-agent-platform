@@ -5,7 +5,7 @@ import { dbOne, dbQuery, withTenant, type Q } from '../../db/index.js';
 import { ApiError } from '../../lib/errors.js';
 import { recordAudit } from '../../lib/audit.js';
 import { recordUsage } from '../usage.js';
-import { storage } from '../../lib/storage.js';
+import { storageFor } from '../../lib/storage.js';
 import { logger } from '../../lib/logger.js';
 import { decryptSecret } from '../../lib/crypto.js';
 import { requestJson } from '../../lib/http.js';
@@ -14,6 +14,7 @@ import { getOcrSettings, updateOcrSettings, type OcrSettings } from './settings.
 import { checksum, detectFormat, extractNative, formatNeedsOcr, validateSignature, type DocumentFormat, type NativeExtraction, type NativePage } from './native.js';
 import { combinePageDetections, detectLanguage, resolveTargetLanguages, type LanguageDetection } from './languages.js';
 import { listProviderStatus, resolveOcrProvider, unsupportedLanguageMessage } from './registry.js';
+import { engineStatus } from './engine.js';
 import { decodeCodes, describeCodes, LINEAR_FORMATS, QR_FORMATS, type DecodedCode } from './codes.js';
 import { OcrProviderError, type FailureCode, type OcrLanguage, type OcrPageResult } from './types.js';
 import {
@@ -182,13 +183,14 @@ export async function createDocument(orgId: string, userId: string | null, input
       )).rows[0] ?? null,
     );
     if (existing) {
-      return { id: existing.id, format: existing.format, storage: storage().describe(), duplicate: true, status: existing.status };
+      return { id: existing.id, format: existing.format, storage: (await storageFor(orgId)).describe(), duplicate: true, status: existing.status };
     }
   }
 
+  const store = await storageFor(orgId);
   const id = crypto.randomUUID();
   const key = documentStorageKey(orgId, id, input.name);
-  await storage().put(key, input.buffer, input.mimeType);
+  await store.put(key, input.buffer, input.mimeType);
 
   await withTenant({ orgId, userId }, async (q) => {
     await q.query(
@@ -217,7 +219,7 @@ export async function createDocument(orgId: string, userId: string | null, input
   });
   await addEvent(orgId, id, 'queued', `Document accepted (${format}) and queued for processing`);
   await enqueue('ocr.process', { orgId, documentId: id, notify: input.notify ?? null }, { orgId });
-  return { id, format, storage: storage().describe(), duplicate: false };
+  return { id, format, storage: store.describe(), duplicate: false };
 }
 
 /* ---------------------------------- reads --------------------------------- */
@@ -378,7 +380,7 @@ export async function getPage(orgId: string, documentId: string, pageNumber: num
 export async function readDocumentFile(orgId: string, documentId: string) {
   const row = await dbOne<DocumentRecord>('SELECT * FROM ocr_documents WHERE id = $1 AND org_id = $2', [documentId, orgId]);
   if (!row) throw ApiError.notFound('Document not found');
-  const buffer = await storage().get(row.storage_key);
+  const buffer = await (await storageFor(orgId)).get(row.storage_key);
   return { buffer, name: row.name, mimeType: row.mime_type ?? 'application/octet-stream', checksum: row.checksum };
 }
 
@@ -550,7 +552,7 @@ export async function reprocessDocument(orgId: string, userId: string | null, do
 export async function deleteDocument(orgId: string, userId: string, documentId: string) {
   const row = await dbOne<DocumentRecord>('SELECT * FROM ocr_documents WHERE id = $1 AND org_id = $2', [documentId, orgId]);
   if (!row) throw ApiError.notFound('Document not found');
-  await storage().delete(row.storage_key).catch(() => {});
+  await (await storageFor(orgId)).delete(row.storage_key).catch(() => {});
   await withTenant({ orgId, userId }, async (q) => {
     await q.query('DELETE FROM ocr_documents WHERE id = $1 AND org_id = $2', [documentId, orgId]);
     await recordAudit(q, { orgId, actorUserId: userId, action: 'document.deleted', resourceType: 'document', resourceId: documentId });
@@ -669,6 +671,24 @@ export function mergeExtractedTables(
 
 const processingDocuments = new Set<string>();
 
+/** Real worker state for operators: this engine runs inside the server process. */
+export async function ocrWorkerState() {
+  const engine = await engineStatus();
+  return {
+    mode: 'in-process' as const,
+    concurrency: 1,
+    active: processingDocuments.size,
+    activeDocuments: [...processingDocuments].map((key) => {
+      const [orgId, documentId] = key.split(':');
+      return { orgId, documentId };
+    }),
+    engineAvailable: engine.engine.available,
+    ocrLanguages: engine.ocrLanguages,
+    pdfRenderer: engine.pdfRenderer,
+    timeoutMs: engine.limits.timeoutMs,
+  };
+}
+
 export async function processDocumentJob(orgId: string, documentId: string): Promise<void> {
   const key = `${orgId}:${documentId}`;
   // The webhook may process a Telegram file directly while the queued job is
@@ -697,7 +717,7 @@ async function processDocumentJobUnlocked(orgId: string, documentId: string): Pr
     await setStatus(orgId, documentId, 'validating');
     await addEvent(orgId, documentId, 'validating', 'Validating file size and content signature');
 
-    const buffer = await storage().get(row.storage_key);
+    const buffer = await (await storageFor(orgId)).get(row.storage_key);
     const maxBytes = Math.min(config.maxUploadBytes, settings.maxFileMb * 1024 * 1024);
     if (buffer.length > maxBytes) throw Object.assign(new Error('The document is larger than the configured limit'), { failureCode: 'FILE_TOO_LARGE' });
     const format = detectFormat(row.name, row.mime_type ?? '');
@@ -1089,16 +1109,26 @@ registerHandler('ocr.telegram_fetch', async (payload) => {
 /* ------------------------------- capabilities ------------------------------ */
 
 export async function ocrCapabilities(orgId: string) {
-  const [providers, settings] = await Promise.all([listProviderStatus(orgId), getOcrSettings(orgId)]);
+  const [providers, settings, engine] = await Promise.all([
+    listProviderStatus(orgId),
+    getOcrSettings(orgId),
+    engineStatus(),
+  ]);
   return {
     settings,
     providers,
-    languages: [
-      { code: 'eng', label: 'English' },
-      { code: 'amh', label: 'Amharic' },
-      { code: 'orm', label: 'Afaan Oromoo' },
-      { code: 'tir', label: 'Tigrinya' },
-    ],
+    engine,
+    // A language is only marked available when its traineddata file is on disk.
+    // Afaan Oromoo stays detection-only because no Tesseract model exists.
+    languages: engine.models.map((model) => ({
+      code: model.code,
+      label: model.label,
+      available: model.availableForOcr,
+      tesseractModel: model.tesseractModel,
+      script: model.script,
+      installedBytes: model.fileBytes,
+      note: model.note,
+    })),
     categories: Object.entries(CATEGORY_LABELS).map(([value, label]) => ({ value, label })),
   };
 }

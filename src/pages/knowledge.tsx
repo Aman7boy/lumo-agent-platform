@@ -419,6 +419,12 @@ export default function KnowledgePage() {
                 Save
               </Button>
             </form>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-elevated/30 px-3 py-2.5">
+              <p className="text-[12px] text-muted">
+                Need a custom or non-OpenAI embedding provider? Add it in Service configuration. A configured, tested default embedding provider is used automatically when no legacy provider is selected above.
+              </p>
+              <Button size="sm" variant="outline" onClick={() => { window.location.href = '/app/configuration?category=embeddings'; }}>Configure embeddings</Button>
+            </div>
           </CardBody>
         </Card>
       ) : null}

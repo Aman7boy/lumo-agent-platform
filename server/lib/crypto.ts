@@ -72,6 +72,24 @@ export function randomToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString('base64url');
 }
 
+/**
+ * CSRF token for a session, derived from the session token itself. Deriving
+ * (rather than storing) means the expected value can always be reproduced
+ * server-side from the session cookie alone. The browser reads it from the
+ * `/api/auth/me` response body, so a dropped or unsent `nexus_csrf` cookie
+ * can no longer desync the pair and fail every mutation with 403 after a
+ * few minutes of use.
+ */
+// Uses the config sessionSecret (HMAC key) rather than the plaintext session
+// token (which is only ever a sha256() hash in the DB) so the derived value
+// is not predictable from any leaked database row.
+export function csrfTokenForSession(sessionToken: string): string {
+  return crypto
+    .createHmac('sha256', config.sessionSecret)
+    .update(`csrf:${sessionToken}`)
+    .digest('base64url');
+}
+
 export function randomId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(16).toString('hex')}`;
 }

@@ -577,6 +577,8 @@ interface Integration {
   capabilities: string[] | null;
   supported: boolean;
   unavailableReason: string | null;
+  configured?: boolean;
+  availability?: string;
   credentials: IntegrationCredential[];
   operations: { key: string; name: string; description: string }[];
 }
@@ -639,7 +641,7 @@ export const IntegrationsPage = () => {
   };
 
   const testMutation = useMutation({
-    mutationFn: (id: string) => api<{ ok: boolean; message?: string; detail?: string }>(`/integrations/credentials/${id}/test`, { method: 'POST', body: {} }),
+    mutationFn: (id: string) => api<{ ok: boolean; message?: string; detail?: string }>(`/integrations/connections/${id}/test`, { method: 'POST', body: {} }),
     onSuccess: (result) => {
       invalidate();
       push({ tone: 'success', title: 'Connection verified', description: result?.message ?? result?.detail });
@@ -651,7 +653,7 @@ export const IntegrationsPage = () => {
   });
 
   const disconnectMutation = useMutation({
-    mutationFn: (id: string) => api(`/integrations/credentials/${id}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => api(`/integrations/connections/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
       setPendingDisconnect(null);
       invalidate();
@@ -735,8 +737,8 @@ export const IntegrationsPage = () => {
                         <p className="truncate text-[14px] font-semibold text-fg">{integration.name}</p>
                         <p className="text-[10.5px] uppercase tracking-wide text-muted">{integration.authType}</p>
                       </div>
-                      <Badge tone={integration.credentials.some((credential) => credential.status === 'connected') ? 'success' : 'neutral'}>
-                        {integration.credentials.some((credential) => credential.status === 'connected') ? 'connected' : 'not connected'}
+                      <Badge tone={integration.credentials.some((credential) => credential.status === 'connected') ? 'success' : integration.availability === 'available' || integration.availability === undefined ? 'neutral' : integration.availability === 'disabled' ? 'danger' : 'warning'}>
+                        {integration.credentials.some((credential) => credential.status === 'connected') ? 'connected' : (integration.availability ?? 'available')}
                       </Badge>
                     </div>
                     <p className="line-clamp-3 text-[12px] leading-relaxed text-muted">{integration.description}</p>
@@ -749,7 +751,7 @@ export const IntegrationsPage = () => {
                         ))}
                       </div>
                     ) : null}
-                    {!integration.supported && integration.unavailableReason ? (
+                    {integration.unavailableReason ? (
                       <p className="rounded-md border border-line bg-elevated/50 px-2 py-1.5 text-[11px] leading-relaxed text-muted">
                         {integration.unavailableReason}
                       </p>

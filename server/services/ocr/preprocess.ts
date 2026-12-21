@@ -52,12 +52,15 @@ export async function analyzeImageQuality(buffer: Buffer): Promise<ImageQuality>
   const variance = Math.max(sumSquares / Math.max(pixels, 1) - brightness * brightness, 0);
   const contrast = Math.sqrt(variance);
   const warnings: string[] = [];
-  if (image.width < 800 || image.height < 800) {
+  // A4 at 150 DPI is about 1240×1750. The shorter side is the useful measure: a
+  // wide 1600×746 page is not "small".
+  if (Math.min(image.width, image.height) < 700) {
     warnings.push(`The image is small (${image.width}×${image.height}); scan or photograph at a higher resolution for better accuracy`);
   }
   if (contrast < 22) warnings.push('The image has low contrast; text may be hard to read');
   if (brightness < 45) warnings.push('The image is very dark');
-  if (brightness > 225) warnings.push('The image is very bright or overexposed');
+  // A white page has high mean brightness by design, so only flag clipping.
+  if (brightness > 248) warnings.push('The image is overexposed; light text may be lost');
   return { width: image.width, height: image.height, brightness: Math.round(brightness), contrast: Math.round(contrast * 10) / 10, warnings };
 }
 

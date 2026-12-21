@@ -67,7 +67,15 @@ export async function listConversations(orgId: string, options: ConversationList
 
 export async function createConversation(
   orgId: string,
-  input: { agentId: string; userId?: string | null; channel?: string; title?: string | null; externalRef?: string | null },
+  input: {
+    agentId: string;
+    userId?: string | null;
+    channel?: string;
+    title?: string | null;
+    externalRef?: string | null;
+    /** Set for conversations created through the application runtime API. */
+    applicationId?: string | null;
+  },
 ) {
   const conversationId = await withTenant({ orgId }, async (q) => {
     const agent = await q.query('SELECT id, status FROM agents WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL', [
@@ -75,9 +83,16 @@ export async function createConversation(
       orgId,
     ]);
     if (!agent.rows.length) throw ApiError.notFound('Agent not found');
+    if (input.applicationId) {
+      const assigned = await q.query(
+        'SELECT 1 FROM client_application_agents WHERE application_id = $1 AND agent_id = $2 AND org_id = $3',
+        [input.applicationId, input.agentId, orgId],
+      );
+      if (!assigned.rows.length) throw ApiError.notFound('Agent not found for this application');
+    }
     const { rows } = await q.query<{ id: string }>(
-      `INSERT INTO conversations (org_id, agent_id, user_id, channel, title, external_ref)
-       VALUES ($1,$2,$3,$4,$5,$6)
+      `INSERT INTO conversations (org_id, agent_id, user_id, channel, title, external_ref, application_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
        ON CONFLICT DO NOTHING RETURNING id`,
       [
         orgId,
@@ -86,8 +101,10 @@ export async function createConversation(
         input.channel ?? 'web',
         input.title ?? null,
         input.externalRef ?? null,
+        input.applicationId ?? null,
       ],
     );
+    if (!rows.length) throw ApiError.conflict('Could not create this conversation');
     return rows[0]!.id;
   });
 

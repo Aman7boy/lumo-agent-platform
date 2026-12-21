@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation } from 'react-router-dom';
-import { api, getStoredOrgId, storeOrgId } from './api';
+import { api, forgetCsrfToken, getStoredOrgId, rememberCsrfToken, storeOrgId } from './api';
 import { FullPageLoader } from '../components/ui';
 
 export interface Workspace {
@@ -22,6 +22,9 @@ export interface Me {
     email: string;
     name: string;
     isPlatformAdmin: boolean;
+    isPlatformOwner?: boolean;
+    emailVerified?: boolean;
+    mfaEnabled?: boolean;
   } | null;
   workspaces: Workspace[];
   currentOrg: {
@@ -41,6 +44,8 @@ export interface Me {
     signupEnabled: boolean;
     billingConfigured: boolean;
     paymentProvider: string;
+    requireEmailVerification?: boolean;
+    emailConfigured?: boolean;
   };
 }
 
@@ -66,6 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Keep the requested workspace in sync with the server's resolved one.
   useEffect(() => {
+    rememberCsrfToken(data?.csrfToken);
     if (!data?.workspaces?.length) {
       if (data && !data.user) storeOrgId(null);
       return;
@@ -95,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     await api('/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+    forgetCsrfToken();
     storeOrgId(null);
     queryClient.clear();
     await refetch();

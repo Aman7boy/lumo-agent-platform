@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, Mic, Plus, RefreshCw, Sparkles, Trash2, Zap } from 'lucide-react';
+import { AlertTriangle, Check, Mic, Pencil, Plus, RefreshCw, Sparkles, Trash2, Zap } from 'lucide-react';
 import { api, timeAgo } from '../lib/api';
+import { ConfigurationManager } from './configuration';
 import { useAuth } from '../lib/auth';
 import {
   Badge,
@@ -40,6 +41,9 @@ interface Provider {
   created_at: string;
   model_count: number;
   agent_count: number;
+  extra_headers?: Record<string, string> | null;
+  timeout_ms?: number | null;
+  capabilities?: string[] | null;
 }
 
 interface ModelRow {
@@ -47,8 +51,31 @@ interface ModelRow {
   model_id: string;
   display_name: string | null;
   context_window: number | null;
+  capabilities?: string[];
   is_default: boolean;
 }
+
+interface CatalogEntry {
+  id: string;
+  name: string;
+  category: 'major' | 'cloud' | 'inference' | 'local';
+  schema: string;
+  baseUrl: string | null;
+  requiresBaseUrl: boolean;
+  implemented: boolean;
+  unavailableReason?: string;
+  docsUrl: string;
+  models: { id: string; name: string; contextWindow?: number; capabilities: string[] }[];
+  configured: number;
+  modelCount: number;
+}
+
+const CATEGORY_LABEL: Record<string, string> = {
+  major: 'AI model providers',
+  cloud: 'Cloud AI platforms',
+  inference: 'Inference platforms',
+  local: 'Self-hosted / local',
+};
 
 const KIND_LABEL: Record<string, string> = {
   openai: 'OpenAI',
@@ -58,17 +85,64 @@ const KIND_LABEL: Record<string, string> = {
   ollama: 'Ollama (local)',
 };
 
+interface ProviderTypeChoice {
+  id: string;
+  label: string;
+  kind: 'openai' | 'openai_compatible' | 'anthropic' | 'gemini' | 'ollama';
+  defaultBaseUrl: string;
+  requiresBaseUrl: boolean;
+  models: string[];
+}
+
+/** Used only when the catalog request itself fails, so the form never shows an empty list. */
+const FALLBACK_TYPES: ProviderTypeChoice[] = [
+  { id: 'openai', label: 'OpenAI', kind: 'openai', defaultBaseUrl: 'https://api.openai.com/v1', requiresBaseUrl: false, models: ['gpt-4o-mini', 'gpt-4o'] },
+  { id: 'anthropic', label: 'Anthropic Claude', kind: 'anthropic', defaultBaseUrl: 'https://api.anthropic.com/v1', requiresBaseUrl: false, models: ['claude-sonnet-4-20250514'] },
+  { id: 'gemini', label: 'Google Gemini', kind: 'gemini', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta', requiresBaseUrl: false, models: ['gemini-2.5-flash'] },
+  { id: 'ollama', label: 'Ollama (self-hosted)', kind: 'ollama', defaultBaseUrl: 'http://127.0.0.1:11434/v1', requiresBaseUrl: false, models: ['llama3.2'] },
+];
+
+const CUSTOM_TYPE: ProviderTypeChoice = {
+  id: 'custom',
+  label: 'Custom endpoint (OpenAI-compatible)',
+  kind: 'openai_compatible',
+  defaultBaseUrl: '',
+  requiresBaseUrl: true,
+  models: [],
+};
+
 export const ProvidersPage = () => {
   const { can } = useAuth();
   const queryClient = useQueryClient();
   const { push } = useToast();
   const [createOpen, setCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
+  const [editing, setEditing] = useState<Provider | null>(null);
+  const [editForm, setEditForm] = useState({ name: '', baseUrl: '', apiKey: '', headers: '', timeoutMs: '60000', isEnabled: true, capabilities: ['chat'] as string[] });
+  const [modelDraft, setModelDraft] = useState({ providerId: '', modelId: '', displayName: '' });
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [preset, setPreset] = useState<CatalogEntry | null>(null);
+  const [catalogFilter, setCatalogFilter] = useState<'all' | CatalogEntry['category']>('all');
+  const [newProvider, setNewProvider] = useState({
+    type: 'openai',
+    customKind: 'openai_compatible' as 'openai_compatible' | 'anthropic' | 'gemini' | 'ollama',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    modelId: 'gpt-4o-mini',
+    headers: '',
+    timeoutMs: '60000',
+    capabilities: ['chat'] as string[],
+  });
 
   const { data, isLoading, error, refetch } = useQuery<{ providers: Provider[] }>({
     queryKey: ['providers'],
     queryFn: () => api('/providers'),
+  });
+
+  const catalogQuery = useQuery<{ catalog: CatalogEntry[] }>({
+    queryKey: ['provider-catalog'],
+    queryFn: () => api('/providers/catalog'),
   });
 
   const models = useQuery<{ models: ModelRow[] }>({
@@ -80,6 +154,7 @@ export const ProvidersPage = () => {
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['providers'] });
     void queryClient.invalidateQueries({ queryKey: ['provider-models'] });
+    void queryClient.invalidateQueries({ queryKey: ['provider-catalog'] });
     void queryClient.invalidateQueries({ queryKey: ['overview'] });
   };
 
@@ -119,6 +194,28 @@ export const ProvidersPage = () => {
     onError: (err) => push({ tone: 'error', title: 'Update failed', description: (err as Error).message }),
   });
 
+  const editMutation = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: Record<string, unknown> }) => api(`/providers/${id}`, { method: 'PATCH', body }),
+    onSuccess: () => {
+      setEditing(null);
+      invalidate();
+      push({ tone: 'success', title: 'Provider updated', description: 'Run "Test connection" to verify the saved settings.' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not update provider', description: (err as Error).message }),
+  });
+
+  const addModelMutation = useMutation({
+    mutationFn: ({ providerId, modelId, displayName }: { providerId: string; modelId: string; displayName?: string }) =>
+      api(`/providers/${providerId}/models`, { method: 'POST', body: { modelId, displayName: displayName || undefined } }),
+    onSuccess: (_result, variables) => {
+      setModelDraft({ providerId: '', modelId: '', displayName: '' });
+      void queryClient.invalidateQueries({ queryKey: ['provider-models', variables.providerId] });
+      invalidate();
+      push({ tone: 'success', title: 'Model added', description: 'The model is now available in the agent builder.' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not add model', description: (err as Error).message }),
+  });
+
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api(`/providers/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
@@ -130,23 +227,164 @@ export const ProvidersPage = () => {
   });
 
   const providers = data?.providers ?? [];
-  const connected = providers.filter((provider) => provider.last_test_status === 'success').length;
+  const connected = providers.filter((provider) => provider.last_test_status === 'ok').length;
+  const catalog = catalogQuery.data?.catalog ?? [];
+  const visibleCatalog = catalog.filter((entry) => catalogFilter === 'all' || entry.category === catalogFilter);
+
+  const connectFromCatalog = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!preset) return;
+    const form = new FormData(event.currentTarget);
+    try {
+      await api(`/providers/catalog/${preset.id}`, {
+        method: 'POST',
+        body: {
+          name: String(form.get('name') ?? '').trim() || undefined,
+          baseUrl: String(form.get('baseUrl') ?? '').trim() || undefined,
+          apiKey: String(form.get('apiKey') ?? '').trim() || null,
+        },
+      });
+      setPreset(null);
+      invalidate();
+      push({ tone: 'success', title: `${preset.name} connected`, description: 'Run "Test connection" to verify the key.' });
+    } catch (err) {
+      push({ tone: 'error', title: 'Could not connect provider', description: (err as Error).message });
+    }
+  };
+
+  const implementedCatalog = catalog.filter((entry) => entry.implemented);
+  const providerTypes: ProviderTypeChoice[] = implementedCatalog.length
+    ? implementedCatalog.map((entry) => ({
+        id: entry.id,
+        label: entry.name,
+        kind: entry.schema as ProviderTypeChoice['kind'],
+        defaultBaseUrl: entry.baseUrl ?? '',
+        requiresBaseUrl: entry.requiresBaseUrl,
+        models: entry.models.map((model) => model.id),
+      }))
+    : FALLBACK_TYPES;
+  const allTypes = [...providerTypes, CUSTOM_TYPE];
+  const selectedType = allTypes.find((entry) => entry.id === newProvider.type) ?? allTypes[0]!;
+
+  const chooseProviderType = (id: string) => {
+    const choice = allTypes.find((entry) => entry.id === id) ?? allTypes[0]!;
+    setNewProvider((current) => ({
+      type: choice.id,
+      customKind: choice.id === 'custom' ? current.customKind : (choice.kind === 'openai_compatible' ? 'openai_compatible' : choice.kind === 'anthropic' ? 'anthropic' : choice.kind === 'gemini' ? 'gemini' : 'ollama'),
+      name: choice.id === 'custom' ? 'Custom provider' : choice.label,
+      baseUrl: choice.defaultBaseUrl,
+      apiKey: '',
+      modelId: choice.models[0] ?? '',
+      headers: '',
+      timeoutMs: current.timeoutMs || '60000',
+      capabilities: current.capabilities?.length ? current.capabilities : ['chat'],
+    }));
+  };
+
+  const openEdit = (provider: Provider) => {
+    setEditing(provider);
+    setEditForm({
+      name: provider.name,
+      baseUrl: provider.base_url ?? '',
+      apiKey: '',
+      headers: Object.entries(provider.extra_headers ?? {}).map(([key, value]) => `${key}: ${value}`).join('\n'),
+      timeoutMs: String(provider.timeout_ms ?? 60000),
+      isEnabled: provider.is_enabled,
+      capabilities: provider.capabilities?.length ? [...provider.capabilities] : ['chat'],
+    });
+  };
+
+  const submitEdit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editing) return;
+    try {
+      const extraHeaders: Record<string, string> = {};
+      for (const line of editForm.headers.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const index = trimmed.indexOf(':');
+        if (index <= 0) throw new Error(`Header line "${trimmed.slice(0, 30)}" must look like Header-Name: value`);
+        extraHeaders[trimmed.slice(0, index).trim()] = trimmed.slice(index + 1).trim();
+      }
+      const timeoutMs = Number(editForm.timeoutMs);
+      if (!Number.isFinite(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300000) throw new Error('Timeout must be between 1000 and 300000 ms');
+      await editMutation.mutateAsync({
+        id: editing.id,
+        body: {
+          name: editForm.name.trim(),
+          baseUrl: editForm.baseUrl.trim() || undefined,
+          apiKey: editForm.apiKey.trim() || undefined,
+          extraHeaders,
+          timeoutMs,
+          capabilities: editForm.capabilities,
+          isEnabled: editForm.isEnabled,
+        },
+      });
+    } catch (err) {
+      push({ tone: 'error', title: 'Could not update provider', description: (err as Error).message });
+    }
+  };
+
+  const openCreate = () => {
+    chooseProviderType('openai');
+    setCreateOpen(true);
+  };
+
+  const openCustom = () => {
+    chooseProviderType('custom');
+    setCreateOpen(true);
+  };
 
   const createProvider = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const modelId = String(form.get('modelId') ?? '').trim();
+    const name = newProvider.name.trim();
+    const baseUrl = newProvider.baseUrl.trim();
+    const apiKey = newProvider.apiKey.trim();
+    const modelId = newProvider.modelId.trim();
+    if (name.length < 2) {
+      push({ tone: 'error', title: 'Name is too short', description: 'Use at least two characters for the provider name.' });
+      return;
+    }
+    if (selectedType.requiresBaseUrl && !baseUrl) {
+      push({ tone: 'error', title: 'API endpoint required', description: `Enter the endpoint URL that ${selectedType.label} accepts.` });
+      return;
+    }
     try {
-      await api('/providers', {
-        method: 'POST',
-        body: {
-          name: String(form.get('name') ?? '').trim(),
-          kind: String(form.get('kind') ?? 'openai'),
-          baseUrl: String(form.get('baseUrl') ?? '').trim() || null,
-          apiKey: String(form.get('apiKey') ?? '').trim() || null,
-          models: modelId ? [{ modelId }] : undefined,
-        },
-      });
+      if (selectedType.id === 'custom') {
+        const extraHeaders: Record<string, string> = {};
+        for (const line of newProvider.headers.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const index = trimmed.indexOf(':');
+          if (index <= 0) throw new Error(`Header line "${trimmed.slice(0, 30)}" must look like Header-Name: value`);
+          extraHeaders[trimmed.slice(0, index).trim()] = trimmed.slice(index + 1).trim();
+        }
+        const timeout = Number(newProvider.timeoutMs || 60000);
+        if (!Number.isFinite(timeout) || timeout < 1000 || timeout > 300000) throw new Error('Timeout must be between 1000 and 300000 ms');
+        await api('/providers', {
+          method: 'POST',
+          body: {
+            name,
+            kind: newProvider.customKind,
+            baseUrl: baseUrl || null,
+            apiKey: apiKey || null,
+            models: modelId ? [{ modelId, capabilities: newProvider.capabilities.length ? newProvider.capabilities : ['chat'] }] : undefined,
+            extraHeaders,
+            timeoutMs: timeout,
+            capabilities: newProvider.capabilities.length ? newProvider.capabilities : ['chat'],
+          },
+        });
+      } else {
+        await api(`/providers/catalog/${selectedType.id}`, {
+          method: 'POST',
+          body: {
+            name,
+            apiKey: apiKey || null,
+            baseUrl: baseUrl || null,
+            models: modelId ? [modelId] : undefined,
+          },
+        });
+      }
       setCreateOpen(false);
       invalidate();
       push({ tone: 'success', title: 'Provider added', description: 'Run "Test connection" to verify the key.' });
@@ -164,7 +402,7 @@ export const ProvidersPage = () => {
         description="Each workspace brings its own keys. Keys are encrypted server-side and never sent to the browser."
         actions={
           can('provider.write') ? (
-            <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => setCreateOpen(true)}>
+            <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
               Add provider
             </Button>
           ) : null
@@ -176,6 +414,79 @@ export const ProvidersPage = () => {
         <StatCard label="Verified" value={connected} hint="Passed a real connection test" />
         <StatCard label="Agents using providers" value={providers.reduce((sum, provider) => sum + provider.agent_count, 0)} />
       </div>
+
+      <Card>
+        <CardBody className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[13.5px] font-semibold text-fg">Provider marketplace</p>
+              <p className="text-[11.5px] text-muted">
+                Only providers with a working adapter are connectable. Unavailable entries say why.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {(['all', 'major', 'inference', 'local', 'cloud'] as const).map((value) => (
+                <Button
+                  key={value}
+                  size="sm"
+                  variant={catalogFilter === value ? 'primary' : 'ghost'}
+                  onClick={() => setCatalogFilter(value)}
+                >
+                  {value === 'all' ? 'All' : CATEGORY_LABEL[value]}
+                </Button>
+              ))}
+            </div>
+          </div>
+          {catalogQuery.isLoading ? (
+            <LoadingBlock lines={2} />
+          ) : catalogQuery.isError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2.5">
+              <p className="text-[12.5px] text-danger">
+                The provider list could not load: {(catalogQuery.error as Error).message}
+              </p>
+              <Button size="sm" variant="outline" onClick={() => void catalogQuery.refetch()}>
+                Try again
+              </Button>
+            </div>
+          ) : visibleCatalog.length === 0 ? (
+            <p className="rounded-lg border border-line bg-elevated/40 px-3 py-2.5 text-[12.5px] text-muted">
+              No provider in this category. Use “All” to see every provider.
+            </p>
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {visibleCatalog.map((entry) => (
+                <div key={entry.id} className="rounded-lg border border-line bg-elevated/40 p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-[13px] font-semibold text-fg">{entry.name}</p>
+                      <p className="text-[11px] text-muted">
+                        {entry.implemented ? `${entry.modelCount} preset model${entry.modelCount === 1 ? '' : 's'}` : 'Not available'}
+                      </p>
+                    </div>
+                    {entry.configured > 0 ? <Badge tone="success">connected</Badge> : null}
+                  </div>
+                  <p className="mt-1 text-[11px] text-muted">
+                    {entry.implemented
+                      ? entry.schema === 'openai_compatible'
+                        ? 'OpenAI-compatible adapter'
+                        : `${entry.schema} adapter`
+                      : entry.unavailableReason}
+                  </p>
+                  <div className="mt-2 flex justify-end">
+                    {entry.implemented && can('provider.write') ? (
+                      <Button size="sm" variant="outline" onClick={() => setPreset(entry)}>
+                        Add
+                      </Button>
+                    ) : (
+                      <Badge tone="neutral">{entry.implemented ? 'read only' : 'coming soon'}</Badge>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
 
       {isLoading ? (
         <Card>
@@ -191,9 +502,14 @@ export const ProvidersPage = () => {
             description="Add an OpenAI, Anthropic, Gemini, Ollama or OpenAI-compatible endpoint with your own API key. Agents cannot reply until a provider is connected."
             action={
               can('provider.write') ? (
-                <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => setCreateOpen(true)}>
-                  Add your first provider
-                </Button>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
+                    Configure manually
+                  </Button>
+                  <Button variant="outline" icon={<Plus className="h-4 w-4" />} onClick={openCustom}>
+                    + Add Custom Provider
+                  </Button>
+                </div>
               ) : undefined
             }
           />
@@ -210,7 +526,7 @@ export const ProvidersPage = () => {
                       <Badge tone="neutral">{KIND_LABEL[provider.kind] ?? provider.kind}</Badge>
                       {provider.is_system ? <Badge tone="accent">platform default</Badge> : null}
                       <Badge tone={statusTone(provider.last_test_status ?? undefined)}>
-                        {provider.last_test_status === 'success'
+                        {provider.last_test_status === 'ok'
                           ? 'verified'
                           : provider.last_test_status === 'error'
                             ? 'connection failed'
@@ -252,9 +568,16 @@ export const ProvidersPage = () => {
                         >
                           Discover models
                         </Button>
-                        <Button size="sm" variant="ghost" onClick={() => toggleMutation.mutate({ id: provider.id, isEnabled: !provider.is_enabled })}>
-                          {provider.is_enabled ? 'Disable' : 'Enable'}
-                        </Button>
+                        {!provider.is_system ? (
+                          <Button size="sm" variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openEdit(provider)}>
+                            Edit
+                          </Button>
+                        ) : null}
+                        {!provider.is_system ? (
+                          <Button size="sm" variant="ghost" onClick={() => toggleMutation.mutate({ id: provider.id, isEnabled: !provider.is_enabled })}>
+                            {provider.is_enabled ? 'Disable' : 'Enable'}
+                          </Button>
+                        ) : null}
                         {!provider.is_system ? (
                           <Button size="sm" variant="ghost" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => setPendingDelete(provider)}>
                             Delete
@@ -270,6 +593,19 @@ export const ProvidersPage = () => {
 
                 {expanded === provider.id ? (
                   <div className="rounded-lg border border-line bg-elevated/40 p-2">
+                    {can('provider.write') ? (
+                      <div className="mb-2 flex flex-wrap items-end gap-2 rounded-lg border border-line bg-surface p-2">
+                        <div className="min-w-[160px] flex-1">
+                          <label htmlFor={`model-id-${provider.id}`} className="mb-1 block text-[11px] font-medium text-muted">Add a custom model ID</label>
+                          <Input id={`model-id-${provider.id}`} value={modelDraft.providerId === provider.id ? modelDraft.modelId : ''} onChange={(event) => setModelDraft({ providerId: provider.id, modelId: event.target.value, displayName: modelDraft.providerId === provider.id ? modelDraft.displayName : '' })} placeholder="Exact model id accepted by this provider" />
+                        </div>
+                        <div className="min-w-[140px] flex-1">
+                          <label htmlFor={`model-name-${provider.id}`} className="mb-1 block text-[11px] font-medium text-muted">Display name (optional)</label>
+                          <Input id={`model-name-${provider.id}`} value={modelDraft.providerId === provider.id ? modelDraft.displayName : ''} onChange={(event) => setModelDraft({ providerId: provider.id, modelId: modelDraft.providerId === provider.id ? modelDraft.modelId : '', displayName: event.target.value })} placeholder="My model" />
+                        </div>
+                        <Button size="sm" variant="outline" icon={<Plus className="h-3.5 w-3.5" />} disabled={!(modelDraft.providerId === provider.id && modelDraft.modelId.trim()) || addModelMutation.isPending} onClick={() => addModelMutation.mutate({ providerId: provider.id, modelId: modelDraft.modelId.trim(), displayName: modelDraft.displayName.trim() || undefined })}>Add model</Button>
+                      </div>
+                    ) : null}
                     {models.isLoading ? (
                       <LoadingBlock lines={2} />
                     ) : (models.data?.models ?? []).length === 0 ? (
@@ -311,27 +647,119 @@ export const ProvidersPage = () => {
         description="The API key is encrypted at rest with the server's secret key."
       >
         <form onSubmit={createProvider} className="space-y-4">
-          <Field label="Display name">
-            <Input name="name" required minLength={2} placeholder="Production OpenAI" />
-          </Field>
-          <Field label="Provider type">
-            <Select name="kind" defaultValue="openai">
-              {Object.entries(KIND_LABEL).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
+          <Field label="Provider" description="Pick a provider, or a custom endpoint. The fields below change to match it.">
+            <Select value={newProvider.type} onChange={(event) => chooseProviderType(event.target.value)}>
+              {providerTypes.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.label}
                 </option>
               ))}
+              <option value={CUSTOM_TYPE.id}>+ Add Custom Provider</option>
             </Select>
           </Field>
-          <Field label="API endpoint" hint="optional" description="Required for OpenAI-compatible, Azure or self-hosted endpoints.">
-            <Input name="baseUrl" type="url" placeholder="https://api.openai.com/v1" />
+          <Field label="Display name" description="How this connection appears in the workspace.">
+            <Input
+              value={newProvider.name}
+              onChange={(event) => setNewProvider((current) => ({ ...current, name: event.target.value }))}
+              required
+              minLength={2}
+              placeholder="Production OpenAI"
+            />
           </Field>
-          <Field label="API key">
-            <Input name="apiKey" type="password" autoComplete="off" placeholder="sk-…" />
+          <Field
+            label="API endpoint"
+            hint={selectedType.requiresBaseUrl || selectedType.kind === 'openai_compatible' ? 'required' : 'optional'}
+            description={
+              selectedType.id === 'custom'
+                ? 'The full base URL of your OpenAI-compatible API, for example https://llm.example.com/v1.'
+                : selectedType.defaultBaseUrl
+                  ? `Default: ${selectedType.defaultBaseUrl}. Change it only for a proxy or self-hosted gateway.`
+                  : 'Enter the exact endpoint URL this provider uses.'
+            }
+          >
+            <Input
+              value={newProvider.baseUrl}
+              onChange={(event) => setNewProvider((current) => ({ ...current, baseUrl: event.target.value }))}
+              type="url"
+              required={selectedType.requiresBaseUrl || selectedType.kind === 'openai_compatible'}
+              placeholder={selectedType.defaultBaseUrl || 'https://…'}
+            />
           </Field>
-          <Field label="Default model" hint="optional">
-            <Input name="modelId" placeholder="gpt-4o-mini" />
+          <Field
+            label="API key"
+            hint={selectedType.id === 'ollama' || selectedType.id === 'vllm' || selectedType.id === 'lmstudio' ? 'optional for local' : 'required for hosted APIs'}
+            description="Stored encrypted. Only the masked hint is returned later."
+          >
+            <Input
+              value={newProvider.apiKey}
+              onChange={(event) => setNewProvider((current) => ({ ...current, apiKey: event.target.value }))}
+              type="password"
+              autoComplete="off"
+              placeholder="sk-…"
+            />
           </Field>
+          <Field
+            label="Model"
+            hint="optional"
+            description={
+              selectedType.models.length
+                ? 'Choose a preset model or type the exact id your account can use.'
+                : 'Type the exact model id this endpoint accepts.'
+            }
+          >
+            <Input
+              value={newProvider.modelId}
+              onChange={(event) => setNewProvider((current) => ({ ...current, modelId: event.target.value }))}
+              list="new-provider-models"
+              placeholder="gpt-4o-mini"
+            />
+            <datalist id="new-provider-models">
+              {selectedType.models.map((model) => (
+                <option key={model} value={model} />
+              ))}
+            </datalist>
+          </Field>
+          {selectedType.id === 'custom' ? (
+            <>
+              <Field label="Request format / adapter" description="Choose the API shape your endpoint uses. A custom endpoint is not limited to OpenAI-compatible APIs.">
+                <Select value={newProvider.customKind} onChange={(event) => setNewProvider((current) => ({ ...current, customKind: event.target.value as typeof current.customKind }))}>
+                  <option value="openai_compatible">OpenAI-compatible chat completions</option>
+                  <option value="anthropic">Anthropic Messages API</option>
+                  <option value="gemini">Google Gemini generateContent API</option>
+                  <option value="ollama">Ollama API</option>
+                </Select>
+              </Field>
+              <Field label="Supported capabilities" description="Used to show what this custom model can do in the agent builder.">
+                <div className="flex flex-wrap gap-1.5">
+                  {['chat', 'streaming', 'tools', 'vision', 'reasoning', 'embeddings'].map((capability) => {
+                    const active = newProvider.capabilities.includes(capability);
+                    return (
+                      <button
+                        key={capability}
+                        type="button"
+                        onClick={() => setNewProvider((current) => ({ ...current, capabilities: active ? current.capabilities.filter((item) => item !== capability) : [...current.capabilities, capability] }))}
+                        className={`rounded-full border px-2.5 py-1 text-[11.5px] ${active ? 'border-primary bg-primary text-on-primary' : 'border-line bg-surface text-muted'}`}
+                      >
+                        {capability}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Field>
+              <Field label="Additional HTTP headers" hint="optional" description="One header per line, for example X-Tenant: acme. Values are encrypted at rest and never returned to the browser.">
+                <textarea
+                  value={newProvider.headers}
+                  onChange={(event) => setNewProvider((current) => ({ ...current, headers: event.target.value }))}
+                  rows={2}
+                  placeholder="X-Custom-Header: value"
+                  className="w-full rounded-xl border border-line bg-surface px-3.5 py-2 font-mono text-[12px] text-fg outline-none focus:border-primary/70"
+                />
+              </Field>
+              <Field label="Request timeout (ms)" description="Between 1000 and 300000 ms.">
+                <Input type="number" min={1000} max={300000} value={newProvider.timeoutMs} onChange={(event) => setNewProvider((current) => ({ ...current, timeoutMs: event.target.value }))} />
+              </Field>
+            </>
+          ) : null}
           <div className="flex justify-end gap-2 border-t border-line pt-3">
             <Button type="button" variant="ghost" onClick={() => setCreateOpen(false)}>
               Cancel
@@ -339,6 +767,112 @@ export const ProvidersPage = () => {
             <Button type="submit" variant="primary">
               Add provider
             </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(preset)}
+        onClose={() => setPreset(null)}
+        title={`Connect ${preset?.name ?? 'provider'}`}
+        description="The API key is encrypted at rest and never sent back to the browser."
+      >
+        <form onSubmit={connectFromCatalog} className="space-y-4">
+          <Field label="Display name">
+            <Input name="name" defaultValue={preset?.name ?? ''} placeholder={preset?.name ?? ''} />
+          </Field>
+          <Field
+            label="API endpoint"
+            hint={preset?.requiresBaseUrl ? 'required' : 'optional'}
+            description={preset?.baseUrl ? `Default: ${preset.baseUrl}` : 'This provider needs its endpoint URL.'}
+          >
+            <Input
+              name="baseUrl"
+              type="url"
+              required={preset?.requiresBaseUrl}
+              placeholder={preset?.baseUrl ?? 'https://…'}
+            />
+          </Field>
+          <Field label="API key" description="Stored encrypted. You can update or revoke it later.">
+            <Input name="apiKey" type="password" autoComplete="off" placeholder="sk-…" />
+          </Field>
+          {preset?.models.length ? (
+            <p className="text-[11.5px] text-muted">
+              This adds {preset.models.length} preset model{preset.models.length === 1 ? '' : 's'}:{' '}
+              {preset.models.map((model) => model.id).join(', ')}. You can add more models after saving.
+            </p>
+          ) : (
+            <p className="text-[11.5px] text-muted">
+              No preset models. Register the exact model id your endpoint accepts after saving.
+            </p>
+          )}
+          <div className="flex justify-end gap-2 border-t border-line pt-3">
+            <Button type="button" variant="ghost" onClick={() => setPreset(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary">
+              Connect provider
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(editing)}
+        onClose={() => setEditing(null)}
+        title={`Edit ${editing?.name ?? 'AI provider'}`}
+        description="Secrets stay encrypted. Leave the API key blank to keep the saved key. Saving new connection settings does not mark the provider as tested."
+      >
+        <form onSubmit={submitEdit} className="space-y-4">
+          <Field label="Display name">
+            <Input value={editForm.name} onChange={(event) => setEditForm((current) => ({ ...current, name: event.target.value }))} required minLength={2} maxLength={120} />
+          </Field>
+          <Field label="API endpoint" hint="optional" description="Change this only for a proxy or self-hosted gateway.">
+            <Input type="url" value={editForm.baseUrl} onChange={(event) => setEditForm((current) => ({ ...current, baseUrl: event.target.value }))} placeholder={editing?.base_url ?? 'https://…'} />
+          </Field>
+          <Field label="API key" hint="leave blank to keep" description={editing?.api_key_hint ? `Saved key: ${editing.api_key_hint}` : 'No API key saved yet.'}>
+            <Input type="password" autoComplete="off" value={editForm.apiKey} onChange={(event) => setEditForm((current) => ({ ...current, apiKey: event.target.value }))} placeholder="Enter a new key to replace the saved key" />
+          </Field>
+          <Field label="Additional HTTP headers" hint="optional" description="One header per line: Header-Name: value. These values are encrypted at rest.">
+            <textarea
+              value={editForm.headers}
+              onChange={(event) => setEditForm((current) => ({ ...current, headers: event.target.value }))}
+              rows={2}
+              placeholder="X-Custom-Header: value"
+              className="w-full rounded-xl border border-line bg-surface px-3.5 py-2 font-mono text-[12px] text-fg outline-none focus:border-primary/70"
+            />
+          </Field>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Timeout (ms)">
+              <Input type="number" min={1000} max={300000} value={editForm.timeoutMs} onChange={(event) => setEditForm((current) => ({ ...current, timeoutMs: event.target.value }))} />
+            </Field>
+            <Field label="Provider state">
+              <Select value={editForm.isEnabled ? 'enabled' : 'disabled'} onChange={(event) => setEditForm((current) => ({ ...current, isEnabled: event.target.value === 'enabled' }))}>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </Select>
+            </Field>
+          </div>
+          <Field label="Supported capabilities" description="Used to show what this provider can do in the agent builder.">
+            <div className="flex flex-wrap gap-1.5">
+              {['chat', 'streaming', 'tools', 'vision', 'reasoning', 'embeddings'].map((capability) => {
+                const active = editForm.capabilities.includes(capability);
+                return (
+                  <button
+                    key={capability}
+                    type="button"
+                    onClick={() => setEditForm((current) => ({ ...current, capabilities: active ? current.capabilities.filter((item) => item !== capability) : [...current.capabilities, capability] }))}
+                    className={`rounded-full border px-2.5 py-1 text-[11.5px] ${active ? 'border-primary bg-primary text-on-primary' : 'border-line bg-surface text-muted'}`}
+                  >
+                    {capability}
+                  </button>
+                );
+              })}
+            </div>
+          </Field>
+          <div className="flex justify-end gap-2 border-t border-line pt-3">
+            <Button type="button" variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
+            <Button type="submit" variant="primary" loading={editMutation.isPending}>Save changes</Button>
           </div>
         </form>
       </Modal>
@@ -543,6 +1077,16 @@ export const VoicePage = () => {
         description="Agents configured with this provider lose audio replies."
         confirmLabel="Remove"
       />
+
+      <div className="space-y-3 border-t border-line pt-5">
+        <div>
+          <h2 className="text-[16px] font-semibold text-fg">Speech-to-text, TTS and voice processing</h2>
+          <p className="mt-1 text-[12.5px] text-muted">
+            Configure multiple STT and TTS providers with your own credentials, models, voices, endpoints and parameters. Add custom providers without a code change. The default active, tested STT provider is used for voice transcription; the default TTS provider is used when an agent has no legacy voice selected.
+          </p>
+        </div>
+        <ConfigurationManager scope="tenant" initialCategory="stt" categoriesFilter={['stt', 'tts', 'voice_processing', 'audio_processing']} />
+      </div>
     </div>
   );
 };

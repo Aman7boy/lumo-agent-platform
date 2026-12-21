@@ -2,7 +2,7 @@ import { config } from '../config.js';
 import { dbOne, withTenant, type Q } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
 import { recordAudit } from '../lib/audit.js';
-import { storage, storageKey } from '../lib/storage.js';
+import { storageFor, storageKey } from '../lib/storage.js';
 import { safeFetch } from '../lib/ssrf.js';
 import { toVectorLiteral } from './embeddings.js';
 import { embedTexts } from './embeddings.js';
@@ -178,14 +178,14 @@ export async function getSource(orgId: string, sourceId: string) {
 
 async function createSource(
   orgId: string,
-  userId: string,
-  input: { name: string; type: 'document' | 'url' | 'text'; description?: string },
+  userId: string | null,
+  input: { name: string; type: 'document' | 'url' | 'text'; description?: string; applicationId?: string | null },
 ): Promise<string> {
   return withTenant({ orgId, userId }, async (q) => {
     const { rows } = await q.query<{ id: string }>(
-      `INSERT INTO knowledge_sources (org_id, name, description, type, status, created_by)
-       VALUES ($1,$2,$3,$4,'pending',$5) RETURNING id`,
-      [orgId, input.name.trim(), input.description ?? null, input.type, userId],
+      `INSERT INTO knowledge_sources (org_id, name, description, type, status, created_by, application_id)
+       VALUES ($1,$2,$3,$4,'pending',$5,$6) RETURNING id`,
+      [orgId, input.name.trim(), input.description ?? null, input.type, userId, input.applicationId ?? null],
     );
     return rows[0]!.id;
   });
@@ -197,7 +197,7 @@ export async function addTextSource(orgId: string, userId: string, input: { name
   const sourceId = await createSource(orgId, userId, { name: input.name || 'Text input', type: 'text', description: input.description });
   const buffer = Buffer.from(input.text, 'utf8');
   const key = storageKey(orgId, sourceId, `${input.name || 'text-input'}.txt`);
-  await storage().put(key, buffer, 'text/plain');
+  await (await storageFor(orgId)).put(key, buffer, 'text/plain');
   await withTenant({ orgId, userId }, async (q) => {
     await q.query(
       `INSERT INTO documents (org_id, knowledge_source_id, name, mime_type, size_bytes, storage_key, status)
@@ -231,7 +231,7 @@ export async function addUrlSource(orgId: string, userId: string, input: { name?
   });
   const buffer = Buffer.from(text, 'utf8');
   const key = storageKey(orgId, sourceId, `${hostname}.txt`);
-  await storage().put(key, buffer, 'text/plain');
+  await (await storageFor(orgId)).put(key, buffer, 'text/plain');
   await withTenant({ orgId, userId }, async (q) => {
     await q.query(
       `INSERT INTO documents (org_id, knowledge_source_id, name, mime_type, size_bytes, storage_key, source_url, status)
@@ -251,9 +251,10 @@ export async function addUrlSource(orgId: string, userId: string, input: { name?
 
 export async function addFileSource(
   orgId: string,
-  userId: string,
+  userId: string | null,
   file: { originalname: string; mimetype: string; size: number; buffer: Buffer },
   description?: string,
+  options: { applicationId?: string | null; agentId?: string | null } = {},
 ) {
   if (file.size > config.maxUploadBytes) {
     throw ApiError.badRequest(`Files must be smaller than ${Math.round(config.maxUploadBytes / 1024 / 1024)}MB`);
@@ -263,9 +264,10 @@ export async function addFileSource(
     name: file.originalname.replace(/\.[^.]+$/, ''),
     type: 'document',
     description,
+    applicationId: options.applicationId ?? null,
   });
   const key = storageKey(orgId, sourceId, file.originalname);
-  await storage().put(key, file.buffer, file.mimetype);
+  await (await storageFor(orgId)).put(key, file.buffer, file.mimetype);
   await withTenant({ orgId, userId }, async (q) => {
     await q.query(
       `INSERT INTO documents (org_id, knowledge_source_id, name, mime_type, size_bytes, storage_key, status)
@@ -277,11 +279,27 @@ export async function addFileSource(
       file.size,
       JSON.stringify({ kind, filename: file.originalname }),
     ]);
-    await recordUsage(q, { orgId, kind: 'storage_bytes', quantity: file.size, metadata: { sourceId } });
-    await recordAudit(q, { orgId, actorUserId: userId, action: 'knowledge.uploaded', resourceType: 'knowledge_source', resourceId: sourceId });
+    if (options.agentId) {
+      const agent = await q.query('SELECT 1 FROM agents WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL', [options.agentId, orgId]);
+      if (!agent.rows.length) throw ApiError.badRequest('One of the selected agents is not available in this workspace');
+      await q.query(
+        `INSERT INTO agent_knowledge (org_id, agent_id, knowledge_source_id) VALUES ($1,$2,$3)
+         ON CONFLICT (agent_id, knowledge_source_id) DO NOTHING`,
+        [orgId, options.agentId, sourceId],
+      );
+    }
+    await recordUsage(q, { orgId, kind: 'storage_bytes', quantity: file.size, metadata: { sourceId, ...(options.applicationId ? { applicationId: options.applicationId } : {}) } });
+    await recordAudit(q, {
+      orgId,
+      actorUserId: userId,
+      action: 'knowledge.uploaded',
+      resourceType: 'knowledge_source',
+      resourceId: sourceId,
+      metadata: options.applicationId ? { applicationId: options.applicationId, agentId: options.agentId ?? null, name: file.originalname } : undefined,
+    });
   });
   await enqueue('knowledge.process', { orgId, sourceId, userId }, { orgId });
-  return { id: sourceId, kind, storage: storage().describe() };
+  return { id: sourceId, kind, storage: (await storageFor(orgId)).describe() };
 }
 
 export async function deleteSource(orgId: string, userId: string, sourceId: string) {
@@ -289,7 +307,7 @@ export async function deleteSource(orgId: string, userId: string, sourceId: stri
     (await q.query<{ storage_key: string | null }>('SELECT storage_key FROM documents WHERE knowledge_source_id = $1', [sourceId])).rows,
   );
   for (const doc of docs) {
-    if (doc.storage_key) await storage().delete(doc.storage_key).catch(() => {});
+    if (doc.storage_key) await (await storageFor(orgId)).delete(doc.storage_key).catch(() => {});
   }
   await withTenant({ orgId, userId }, async (q) => {
     const { rowCount } = await q.query('DELETE FROM knowledge_sources WHERE id = $1 AND org_id = $2', [sourceId, orgId]);
@@ -355,7 +373,7 @@ async function processDocument(
 
   // Text extraction and embedding happen outside the transaction so a slow
   // provider never holds database locks.
-  const buffer = await storage().get(document.storage_key);
+  const buffer = await (await storageFor(orgId)).get(document.storage_key);
   const raw = await extractText(buffer, kind, document.name);
   const chunks = chunkText(raw);
   if (!chunks.length) throw new Error('No readable text could be extracted');
@@ -452,6 +470,22 @@ export async function embeddingStatus(orgId: string) {
   const org = await dbOne<{ settings: Record<string, any> }>('SELECT settings FROM organizations WHERE id = $1', [orgId]);
   const embedding = org?.settings?.embedding ?? null;
   if (!embedding) {
+    try {
+      const { tryResolveRuntimeProvider } = await import('./configuration.js');
+      const runtime = await tryResolveRuntimeProvider(orgId, 'embeddings');
+      if (runtime) {
+        const model = runtime.config?.model ?? runtime.config?.embeddingModel ?? null;
+        return {
+          mode: 'provider',
+          label: `${runtime.name} · ${model ?? 'configured model'}`,
+          detail: 'Configured in Service configuration',
+          providerId: runtime.id,
+          model,
+        };
+      }
+    } catch {
+      /* fall back to built-in */
+    }
     return { mode: 'builtin', label: 'Built-in lexical embeddings', providerId: null, model: null };
   }
   const provider = await dbOne<{ name: string }>('SELECT name FROM ai_providers WHERE id = $1', [embedding.providerId]);

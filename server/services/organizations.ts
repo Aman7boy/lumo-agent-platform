@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import { dbOne, dbQuery, withTransaction, type Q } from '../db/index.js';
 import { ApiError } from '../lib/errors.js';
 import { randomToken, sha256 } from '../lib/crypto.js';
 import type { OrgRole } from '../types.js';
+import type { WorkspaceType } from '../lib/workspace-identity.js';
 import { recordAudit } from '../lib/audit.js';
 import { getPlatformSettings } from './auth.js';
 
@@ -13,6 +15,8 @@ export interface OrgSummary {
   planId: string;
   planName: string;
   status: string;
+  type: WorkspaceType;
+  parentWorkspaceId: string | null;
   memberCount?: number;
   agentCount?: number;
 }
@@ -26,7 +30,17 @@ function slugify(name: string): string {
   return base || 'workspace';
 }
 
-export async function createOrganization(userId: string, name: string): Promise<{ id: string; slug: string }> {
+export interface CreateWorkspaceInput {
+  type?: WorkspaceType;
+  /** Agency workspace id for a client workspace. The agency gains no data access. */
+  parentWorkspaceId?: string | null;
+}
+
+export async function createOrganization(
+  userId: string,
+  name: string,
+  input: CreateWorkspaceInput = {},
+): Promise<{ id: string; slug: string }> {
   const cleanName = name.trim();
   if (cleanName.length < 2) throw ApiError.badRequest('Workspace name must be at least 2 characters');
   const settings = await getPlatformSettings();
@@ -35,6 +49,14 @@ export async function createOrganization(userId: string, name: string): Promise<
   return withTransaction(async (q) => {
     const plan = await q.query<{ id: string }>('SELECT id FROM plans WHERE id = $1', [planId]);
     if (!plan.rows.length) throw ApiError.badRequest('Default plan is not configured');
+    const workspaceType = input.type ?? 'business';
+    const parentId = input.parentWorkspaceId ?? null;
+    if (parentId) {
+      if (workspaceType === 'agency') throw ApiError.badRequest('An agency workspace cannot be a client workspace');
+      const parent = await q.query<{ workspace_type: string }>('SELECT workspace_type FROM organizations WHERE id = $1 AND deleted_at IS NULL', [parentId]);
+      if (!parent.rows.length) throw ApiError.notFound('Agency workspace not found');
+      if (parent.rows[0]!.workspace_type !== 'agency') throw ApiError.badRequest('The parent workspace must be an agency workspace');
+    }
 
     let slug = slugify(cleanName);
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -43,9 +65,11 @@ export async function createOrganization(userId: string, name: string): Promise<
       slug = `${slugify(cleanName)}-${Math.random().toString(36).slice(2, 6)}`;
     }
 
+    const workspaceId = crypto.randomUUID();
     const { rows } = await q.query<{ id: string; slug: string }>(
-      `INSERT INTO organizations (name, slug, plan_id, owner_user_id) VALUES ($1, $2, $3, $4) RETURNING id, slug`,
-      [cleanName, slug, planId, userId],
+      `INSERT INTO organizations (id, name, slug, plan_id, owner_user_id, workspace_type, parent_workspace_id, integration_identity)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, slug`,
+      [workspaceId, cleanName, slug, planId, userId, workspaceType, parentId, `workspace_${workspaceId.replace(/-/g, '')}`],
     );
     const org = rows[0]!;
     await q.query(`INSERT INTO organization_members (org_id, user_id, role) VALUES ($1, $2, 'owner')`, [
@@ -59,7 +83,7 @@ export async function createOrganization(userId: string, name: string): Promise<
     );
     await recordAudit(
       { query: q.query.bind(q), exec: q.exec.bind(q) } as Q,
-      { orgId: org.id, actorUserId: userId, action: 'organization.created', resourceType: 'organization', resourceId: org.id },
+      { orgId: org.id, actorUserId: userId, action: 'organization.created', resourceType: 'organization', resourceId: org.id, metadata: { type: workspaceType, parentWorkspaceId: parentId } },
     );
     return org;
   });
@@ -74,16 +98,18 @@ export async function listMemberships(userId: string): Promise<OrgSummary[]> {
     plan_id: string;
     plan_name: string;
     status: string;
+    workspace_type: WorkspaceType;
+    parent_workspace_id: string | null;
     member_count: number;
     agent_count: number;
   }>(
-    `SELECT o.id, o.name, o.slug, om.role, o.plan_id, p.name AS plan_name, o.status,
+    `SELECT o.id, o.name, o.slug, om.role, o.plan_id, p.name AS plan_name, o.status, o.workspace_type, o.parent_workspace_id,
             (SELECT COUNT(*)::int FROM organization_members m WHERE m.org_id = o.id AND m.status = 'active') AS member_count,
             (SELECT COUNT(*)::int FROM agents a WHERE a.org_id = o.id AND a.deleted_at IS NULL) AS agent_count
      FROM organization_members om
      JOIN organizations o ON o.id = om.org_id
      JOIN plans p ON p.id = o.plan_id
-     WHERE om.user_id = $1 AND om.status = 'active'
+     WHERE om.user_id = $1 AND om.status = 'active' AND o.deleted_at IS NULL
      ORDER BY o.created_at ASC`,
     [userId],
   );
@@ -95,6 +121,8 @@ export async function listMemberships(userId: string): Promise<OrgSummary[]> {
     planId: row.plan_id,
     planName: row.plan_name,
     status: row.status,
+    type: row.workspace_type,
+    parentWorkspaceId: row.parent_workspace_id,
     memberCount: row.member_count,
     agentCount: row.agent_count,
   }));
@@ -103,15 +131,25 @@ export async function listMemberships(userId: string): Promise<OrgSummary[]> {
 export async function resolveMembership(
   userId: string,
   orgId: string,
-): Promise<{ orgId: string; role: OrgRole; orgStatus: string } | null> {
-  const row = await dbOne<{ org_id: string; role: OrgRole; status: string }>(
-    `SELECT om.org_id, om.role, o.status
+): Promise<{
+  orgId: string; role: OrgRole; orgStatus: string;
+  orgType: 'individual' | 'business' | 'agency';
+  parentWorkspaceId: string | null;
+  integrationIdentity: string;
+} | null> {
+  const row = await dbOne<{ org_id: string; role: OrgRole; status: string; workspace_type: string; parent_workspace_id: string | null; integration_identity: string }>(
+    `SELECT om.org_id, om.role, o.status, o.workspace_type, o.parent_workspace_id, o.integration_identity
      FROM organization_members om JOIN organizations o ON o.id = om.org_id
-     WHERE om.user_id = $1 AND om.org_id = $2 AND om.status = 'active'`,
+     WHERE om.user_id = $1 AND om.org_id = $2 AND om.status = 'active' AND o.deleted_at IS NULL`,
     [userId, orgId],
   );
   if (!row) return null;
-  return { orgId: row.org_id, role: row.role, orgStatus: row.status };
+  return {
+    orgId: row.org_id, role: row.role, orgStatus: row.status,
+    orgType: row.workspace_type as 'individual' | 'business' | 'agency',
+    parentWorkspaceId: row.parent_workspace_id,
+    integrationIdentity: row.integration_identity,
+  };
 }
 
 export async function listMembers(orgId: string) {
@@ -140,7 +178,7 @@ export async function updateMemberRole(
     );
     const member = target.rows[0];
     if (!member) throw ApiError.notFound('Member not found');
-    if (member.role === 'owner') throw ApiError.forbidden('The workspace owner role cannot be changed');
+    if (member.role === 'owner') throw ApiError.forbidden('The workspace owner role cannot be changed.', 'owner_role_immutable');
     await q.query('UPDATE organization_members SET role = $1 WHERE id = $2', [role, memberId]);
     await recordAudit(q, {
       orgId,
@@ -161,7 +199,7 @@ export async function removeMember(orgId: string, memberId: string, actorUserId:
     );
     const member = target.rows[0];
     if (!member) throw ApiError.notFound('Member not found');
-    if (member.role === 'owner') throw ApiError.forbidden('The workspace owner cannot be removed');
+    if (member.role === 'owner') throw ApiError.forbidden('The workspace owner cannot be removed.', 'owner_removal_forbidden');
     await q.query('DELETE FROM organization_members WHERE id = $1', [memberId]);
     await recordAudit(q, {
       orgId,
@@ -242,7 +280,7 @@ export async function acceptInvitation(token: string, userId: string, userEmail:
     if (invite.accepted_at) throw ApiError.conflict('This invitation has already been used');
     if (new Date(invite.expires_at).getTime() < Date.now()) throw ApiError.badRequest('This invitation has expired');
     if (invite.email.toLowerCase() !== userEmail.toLowerCase()) {
-      throw ApiError.forbidden(`This invitation was sent to ${invite.email}`);
+      throw ApiError.forbidden(`This invitation was sent to ${invite.email}. Sign in with that email to accept it.`, 'invitation_email_mismatch');
     }
     await q.query(
       `INSERT INTO organization_members (org_id, user_id, role) VALUES ($1, $2, $3)

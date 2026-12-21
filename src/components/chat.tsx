@@ -225,7 +225,7 @@ export function ChatPanel({
   };
 
   return (
-    <div className={cn('flex min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-surface', className)}>
+    <div className={cn('flex min-h-0 flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-card', className)}>
       <div className="flex items-center gap-2.5 border-b border-line px-4 py-2.5">
         <span
           className="flex h-7 w-7 items-center justify-center rounded-md border text-[11px] font-semibold"
@@ -262,7 +262,7 @@ export function ChatPanel({
                   {entry.tools.map((tool, index) => (
                     <div
                       key={`${tool.name}-${index}`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-[#FFFFFF] px-2 py-1 font-mono text-[10.5px]"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 font-mono text-[10.5px]"
                     >
                       {tool.status === 'running' ? (
                         <Loader2 className="h-2.5 w-2.5 animate-spin text-warning" />
@@ -283,10 +283,10 @@ export function ChatPanel({
                   className={cn(
                     'rounded-xl px-3.5 py-2.5 text-[13px] leading-relaxed',
                     entry.role === 'user'
-                      ? 'rounded-br-sm bg-elevated text-fg'
+                      ? 'rounded-br-md bg-primary text-on-primary shadow-sm'
                       : entry.error
                         ? 'border border-danger/30 bg-danger/5 text-fg'
-                        : 'border border-line bg-[#FFFFFF] text-fg',
+                        : 'border border-line bg-canvas text-fg shadow-card',
                   )}
                 >
                   {entry.role === 'assistant' && !entry.error ? (
@@ -345,7 +345,7 @@ export function ChatPanel({
 
       <div className="border-t border-line p-3">
         {file ? (
-          <div className="mb-2 flex items-center gap-2 rounded-md border border-line bg-[#FFFFFF] px-2 py-1.5 text-[11px] text-muted">
+          <div className="mb-2 flex items-center gap-2 rounded-md border border-line bg-surface px-2 py-1.5 text-[11px] text-muted">
             <Paperclip className="h-3 w-3" />
             <span className="min-w-0 flex-1 truncate">{file.name}</span>
             <button onClick={() => setFile(null)} aria-label="Remove attachment">
@@ -366,7 +366,7 @@ export function ChatPanel({
               }}
               rows={1}
               placeholder={`Message ${agentName}…`}
-              className="max-h-32 min-h-[40px] w-full resize-none rounded-lg border border-line bg-[#FFFFFF] px-3 py-2.5 pr-9 text-[13px] text-fg placeholder:text-muted/60 focus:border-primary/50 focus:outline-none"
+              className="max-h-32 min-h-[44px] w-full resize-none rounded-2xl border border-line bg-surface px-4 py-3 pr-10 text-[13.5px] text-fg shadow-card placeholder:text-muted/55 focus:border-primary/60 focus:outline-none focus:ring-4 focus:ring-primary/10"
             />
             <input
               ref={fileInput}

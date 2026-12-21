@@ -187,10 +187,14 @@ export async function touchDeployment(deploymentId: string) {
 
 /** Telegram bot connection: verifies the token with getMe, stores it encrypted
  *  and registers the webhook. Registration failures are surfaced honestly. */
+function telegramApiBase(): string {
+  return (process.env.TELEGRAM_API_BASE ?? 'https://api.telegram.org').replace(/\/+$/, '');
+}
+
 export async function connectTelegram(orgId: string, userId: string, agentId: string, botToken: string) {
   const token = botToken.trim();
   if (!token) throw ApiError.badRequest('Bot token is required');
-  const me = await requestJson(`https://api.telegram.org/bot${token}/getMe`, { timeoutMs: 15000 });
+  const me = await requestJson(`${telegramApiBase()}/bot${token}/getMe`, { timeoutMs: 15000 });
   if (!me.ok) {
     throw ApiError.badRequest(
       `Telegram rejected the bot token: ${me.data?.description ?? `HTTP ${me.status}`}`,
@@ -243,7 +247,7 @@ export async function registerTelegramWebhook(deploymentId: string, webhookUrl: 
   if (!deployment?.secret_enc) return { ok: false, error: 'Telegram bot is not connected' };
   const token = decryptSecret(deployment.secret_enc);
   const secret = deployment.config?.webhook_secret ?? randomToken(24);
-  const response = await requestJson(`https://api.telegram.org/bot${token}/setWebhook`, {
+  const response = await requestJson(`${telegramApiBase()}/bot${token}/setWebhook`, {
     method: 'POST',
     body: {
       url: webhookUrl,
@@ -272,14 +276,14 @@ export async function unregisterTelegramWebhook(deploymentId: string) {
   const deployment = await dbOne<any>('SELECT * FROM deployments WHERE id = $1 AND channel = $2', [deploymentId, 'telegram']);
   if (!deployment?.secret_enc) return;
   const token = decryptSecret(deployment.secret_enc);
-  await requestJson(`https://api.telegram.org/bot${token}/deleteWebhook`, { timeoutMs: 15000 }).catch(() => {});
+  await requestJson(`${telegramApiBase()}/bot${token}/deleteWebhook`, { timeoutMs: 15000 }).catch(() => {});
 }
 
 export async function handleTelegramUpdate(deploymentId: string, secret: string, update: any) {
   const deployment = await dbOne<any>('SELECT * FROM deployments WHERE id = $1 AND channel = $2', [deploymentId, 'telegram']);
   if (!deployment) throw ApiError.notFound('Deployment not found');
   const expected = deployment.config?.webhook_secret;
-  if (!expected || expected !== secret) throw ApiError.forbidden('Invalid Telegram webhook secret');
+  if (!expected || expected !== secret) throw ApiError.forbidden('Invalid Telegram webhook secret.', 'webhook_secret_invalid');
   if (deployment.status !== 'active') return { ignored: true };
   if (!deployment.secret_enc) throw ApiError.badRequest('Telegram bot token missing');
 
@@ -459,6 +463,10 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
     });
   }
 
+  // Extracted Telegram document content is attached to the same agent turn, so
+  // the reply is grounded in the real scan instead of a filename only.
+  let telegramDocumentContext = '';
+
   // Resolve or create the conversation based on chat identifier.
   const conversationId = await resolveExternalConversation(
     deployment.org_id,
@@ -496,20 +504,28 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
       return rows[0]?.id ?? null;
     });
 
-    // Documents and images can enter the organization document intelligence
-    // pipeline; the organization must opt in to automatic Telegram processing.
+    // Supported attachments are scanned automatically by default. The file is
+    // downloaded, validated, stored privately, processed and the extracted
+    // content is handed to the same agent turn below.
     const extractable = attachmentInfo.fileCategory === 'document' || attachmentInfo.fileCategory === 'image';
     if (extractable && attachmentInfo.telegramFileId && attachmentId) {
-      const { queueTelegramAttachment } = await import('./ocr/index.js');
-      await queueTelegramAttachment({
-        orgId: deployment.org_id,
-        deploymentId,
-        fileId: String(attachmentInfo.telegramFileId),
-        filename: attachmentInfo.originalFilename ?? `${attachmentInfo.fileCategory}-${message.message_id}`,
-        mimeType: attachmentInfo.mimeType ?? 'application/octet-stream',
-        attachmentId,
-        messageId: String(message.message_id),
-      }).catch(() => {});
+      await sendTelegramChatMessage(deployment, chatId, 'Document received. Scanning and extracting its contents…');
+      try {
+        const { ingestTelegramAttachment } = await import('./ocr/index.js');
+        const scanned = await ingestTelegramAttachment({
+          orgId: deployment.org_id,
+          deploymentId,
+          fileId: String(attachmentInfo.telegramFileId),
+          filename: attachmentInfo.originalFilename ?? `${attachmentInfo.fileCategory}-${message.message_id}`,
+          mimeType: attachmentInfo.mimeType ?? 'application/octet-stream',
+          attachmentId,
+          messageId: String(message.message_id),
+          chatId: chatId ? String(chatId) : null,
+        });
+        if (scanned) telegramDocumentContext = scanned.context;
+      } catch (error) {
+        telegramDocumentContext = `[Document] The file was received but could not be scanned: ${(error as Error).message}. Explain this honestly to the user and suggest a clearer photo or a supported format.`;
+      }
     }
   }
 
@@ -550,10 +566,15 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
   // --- Run the agent turn with appropriate user message content ---
   // For non-text messages, we pass a structured description so the agent
   // knows what type of content was received.
-  const userMessageContent = buildTelegramUserMessage(
-    { text, caption, photos, document, video, video_note, audio, voice, animation, sticker, contact, location },
-    mediaGroupId
-  );
+  const userMessageContent = [
+    buildTelegramUserMessage(
+      { text, caption, photos, document, video, video_note, audio, voice, animation, sticker, contact, location },
+      mediaGroupId
+    ),
+    telegramDocumentContext,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const { text: reply, events } = await runAgentTurn({
     orgId: deployment.org_id,
@@ -602,6 +623,16 @@ export async function handleTelegramUpdate(deploymentId: string, secret: string,
   return { ok: true };
 }
 
+async function sendTelegramChatMessage(deployment: any, chatId: unknown, text: string) {
+  if (!chatId || !deployment?.secret_enc) return;
+  const token = decryptSecret(deployment.secret_enc);
+  await requestJson(`${telegramApiBase()}/bot${token}/sendMessage`, {
+    method: 'POST',
+    body: { chat_id: String(chatId), text: text.slice(0, 3900) },
+    timeoutMs: 20000,
+  }).catch(() => {});
+}
+
 export async function sendTelegramMessage(orgId: string, agentId: string, chatId: string, text: string) {
   const deployment = await dbOne<any>(
     `SELECT * FROM deployments WHERE org_id = $1 AND agent_id = $2 AND channel = 'telegram'`,
@@ -609,7 +640,7 @@ export async function sendTelegramMessage(orgId: string, agentId: string, chatId
   );
   if (!deployment?.secret_enc) throw ApiError.badRequest('This agent has no connected Telegram bot');
   const token = decryptSecret(deployment.secret_enc);
-  const response = await requestJson(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const response = await requestJson(`${telegramApiBase()}/bot${token}/sendMessage`, {
     method: 'POST',
     body: { chat_id: chatId, text: text.slice(0, 4000) },
     timeoutMs: 20000,
@@ -1025,7 +1056,7 @@ async function sendTelegramResponse(
     // The params already include the media and caption; we just need text for simple cases.
   }
   try {
-    await requestJson(`https://api.telegram.org/bot${token}/${method}`, {
+    await requestJson(`${telegramApiBase()}/bot${token}/${method}`, {
       method: 'POST',
       body: params,
       timeoutMs: 20000,

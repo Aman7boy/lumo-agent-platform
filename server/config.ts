@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-
 const ROOT = process.cwd();
 
 // Node >=20.12 ships process.loadEnvFile; a missing .env is not an error.
@@ -61,12 +60,14 @@ function getCookieSecure(): boolean {
  * provider credentials or sessions.
  */
 function loadSecrets(): { masterKey: Buffer; sessionSecret: string } {
-  const envKey = process.env.MASTER_KEY;
+  const envKey = process.env.MASTER_KEY ?? process.env.ENCRYPTION_KEY;
   const envSession = process.env.SESSION_SECRET;
   if (envKey && envSession) {
     return { masterKey: Buffer.from(envKey, 'base64'), sessionSecret: envSession };
   }
-  if (isProduction) {
+  // The standalone browser worker never stores sessions or credentials; it
+  // only executes browser steps, so it may run without the app secrets.
+  if (isProduction && process.env.BROWSER_WORKER_STANDALONE !== '1') {
     throw new Error('MASTER_KEY and SESSION_SECRET must be set in production');
   }
   const secretsFile = path.join(dataDir, '.dev-secrets.json');
@@ -97,6 +98,7 @@ export const config = {
   dataDir,
   uploadDir: path.join(dataDir, 'uploads'),
   databaseUrl: process.env.DATABASE_URL ?? null,
+  neonAuthUrl: (process.env.AUTH_URL ?? process.env.NEON_AUTH_BASE_URL ?? '').trim() || null,
   pgliteDir: path.resolve(ROOT, process.env.PGLITE_DIR ?? path.join(dataDir, 'pg')),
   masterKey: secrets.masterKey,
   sessionSecret: secrets.sessionSecret,
@@ -121,11 +123,65 @@ export const config = {
     chunkOverlap: envInt('RAG_CHUNK_OVERLAP', 200),
     topK: envInt('RAG_TOP_K', 6),
   },
-  devBootstrap: envBool('DEV_BOOTSTRAP', !isProduction),
+  // Development-only convenience endpoint. Always disabled in production,
+  // regardless of any environment override, so no public endpoint can claim
+  // owner status in a real deployment.
+  devBootstrap: !isProduction && envBool('DEV_BOOTSTRAP', true),
+  /** The one account that may hold platform ownership. Bootstrap only: the
+   *  account must already exist and is promoted explicitly, never on signup. */
+  platformOwnerEmail: (process.env.PLATFORM_OWNER_EMAIL ?? '').trim().toLowerCase() || null,
   /** Allows provider/integration URLs on private networks (self-hosted Ollama,
    *  local gateways). Off by default because user supplied URLs must not reach
    *  internal services. */
   allowPrivateNetwork: envBool('SSRF_ALLOW_PRIVATE', false),
+  /**
+   * Playwright browser engine. The first engine whose binary actually launches
+   * a page is used; the one that ran is reported in health and execution
+   * output, never assumed. List order is the preference order.
+   */
+  browser: {
+    enabled: envBool('BROWSER_ENABLED', true),
+    engines: (process.env.BROWSER_ENGINES ?? 'chromium,firefox,webkit')
+      .split(',')
+      .map((value) => value.trim().toLowerCase())
+      .filter((value) => ['chromium', 'firefox', 'webkit'].includes(value)),
+    executablePath: (process.env.BROWSER_EXECUTABLE_PATH ?? '').trim() || null,
+    headless: envBool('BROWSER_HEADLESS', true),
+    maxDurationMs: envInt('BROWSER_MAX_DURATION_MS', 5 * 60_000),
+    defaultTimeoutMs: envInt('BROWSER_TIMEOUT_MS', 30_000),
+    maxSteps: envInt('BROWSER_MAX_STEPS', 60),
+    maxPages: envInt('BROWSER_MAX_PAGES', 10),
+    maxDownloadBytes: envInt('BROWSER_MAX_DOWNLOAD_MB', 25) * 1024 * 1024,
+    maxConcurrency: Math.max(1, envInt('BROWSER_MAX_CONCURRENCY', 2)),
+    sessionTtlMinutes: envInt('BROWSER_SESSION_TTL_MINUTES', 30),
+    /** Remote browser worker (separate host). When set, browser work is sent
+     *  to the worker over HTTPS with a Bearer token instead of running here. */
+    workerUrl: (process.env.BROWSER_WORKER_URL ?? '').trim() || null,
+    workerToken: (process.env.BROWSER_WORKER_TOKEN ?? '').trim() || null,
+    workerTimeoutMs: envInt('BROWSER_WORKER_TIMEOUT_MS', 30_000),
+    /** Per-organization defaults; a browser_org_limits row overrides them. */
+    orgDailyRunLimit: envInt('BROWSER_ORG_DAILY_RUN_LIMIT', 500),
+    orgMaxConcurrency: Math.max(1, envInt('BROWSER_ORG_MAX_CONCURRENCY', 1)),
+    /** Screenshot/download retention; older artifacts are deleted by cleanup. */
+    artifactRetentionDays: envInt('BROWSER_ARTIFACT_RETENTION_DAYS', 30),
+    approvalTtlHours: Math.max(1, envInt('BROWSER_APPROVAL_TTL_HOURS', 24)),
+    /** Test-only: allow loopback test-site URLs. Never set in production. */
+    allowTestSite: envBool('BROWSER_ALLOW_TEST_SITE', false),
+    launchArgs: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-blink-features=AutomationControlled',
+    ],
+  },
+  telegram: {
+    /** Messages per linked Telegram user per minute before the bot slows down. */
+    userRateLimit: Math.max(5, envInt('TELEGRAM_USER_RATE_LIMIT', 60)),
+    /** A failed webhook event is retried until it reaches this attempt count. */
+    retryMaxAttempts: Math.max(1, envInt('TELEGRAM_RETRY_MAX_ATTEMPTS', 5)),
+    /** Lifetime of a Telegram approval button before the execution expires. */
+    approvalTtlHours: Math.max(1, envInt('TELEGRAM_APPROVAL_TTL_HOURS', 24)),
+  },
   cookieName: 'nexus_session',
   csrfCookieName: 'nexus_csrf',
   dbRole: process.env.DB_APP_ROLE ?? 'nexus_app',

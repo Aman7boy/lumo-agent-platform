@@ -1,4 +1,4 @@
-import { requestJson } from '../../lib/http.js';
+import { iterSseLines, openStream, requestJson } from '../../lib/http.js';
 import { ApiError } from '../../lib/errors.js';
 import {
   providerError,
@@ -59,7 +59,7 @@ function convertContents(params: ChatParams) {
 export class GeminiAdapter implements AiAdapter {
   constructor(public config: ProviderConfig) {}
 
-  async *stream(params: ChatParams): AsyncGenerator<ChatStreamEvent> {
+  private body(params: ChatParams) {
     const { systemInstruction, contents } = convertContents(params);
     const body: Record<string, unknown> = {
       contents,
@@ -80,39 +80,70 @@ export class GeminiAdapter implements AiAdapter {
         },
       ];
     }
+    return body;
+  }
 
-    const url = joinUrl(this.config.baseUrl, `/models/${encodeURIComponent(params.model)}:generateContent`);
-    const response = await requestJson(url, {
+  /**
+   * Real server-sent-event streaming via `:streamGenerateContent?alt=sse`.
+   * Gemini emits one JSON object per `data:` line; text deltas arrive as
+   * candidate parts and usageMetadata arrives on the final chunk.
+   */
+  async *stream(params: ChatParams): AsyncGenerator<ChatStreamEvent> {
+    const url = joinUrl(
+      this.config.baseUrl,
+      `/models/${encodeURIComponent(params.model)}:streamGenerateContent?alt=sse`,
+    );
+    const response = await openStream(url, {
       method: 'POST',
       headers: { 'x-goog-api-key': this.config.apiKey, ...this.config.extraHeaders },
-      body,
+      body: this.body(params),
       timeoutMs: params.timeoutMs ?? this.config.timeoutMs,
     });
-    if (!response.ok) throw ApiError.upstream(providerError(response.status, response.text));
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw ApiError.upstream(providerError(response.status, text));
+    }
 
-    const candidate = response.data?.candidates?.[0];
     const calls: ChatToolCall[] = [];
-    for (const part of candidate?.content?.parts ?? []) {
-      if (typeof part.text === 'string' && part.text.length) {
-        yield { type: 'text', delta: part.text };
+    let usageSent = false;
+
+    for await (const line of iterSseLines(response)) {
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let json: any;
+      try {
+        json = JSON.parse(payload);
+      } catch {
+        continue;
       }
-      if (part.functionCall?.name) {
-        calls.push({
-          id: `gemini_${part.functionCall.name}_${calls.length}`,
-          name: part.functionCall.name,
-          arguments: JSON.stringify(part.functionCall.args ?? {}),
-        });
+      const candidate = json.candidates?.[0];
+      for (const part of candidate?.content?.parts ?? []) {
+        if (typeof part.text === 'string' && part.text.length) {
+          yield { type: 'text', delta: part.text };
+        }
+        if (part.functionCall?.name) {
+          calls.push({
+            id: `gemini_${part.functionCall.name}_${calls.length}`,
+            name: part.functionCall.name,
+            arguments: JSON.stringify(part.functionCall.args ?? {}),
+          });
+        }
+      }
+      const usage = json.usageMetadata;
+      if (usage) {
+        usageSent = true;
+        yield {
+          type: 'usage',
+          inputTokens: Number(usage.promptTokenCount ?? 0),
+          outputTokens: Number(usage.candidatesTokenCount ?? 0),
+        };
       }
     }
+
     if (calls.length) yield { type: 'tool_calls', calls };
-    const usage = response.data?.usageMetadata;
-    if (usage) {
-      yield {
-        type: 'usage',
-        inputTokens: Number(usage.promptTokenCount ?? 0),
-        outputTokens: Number(usage.candidatesTokenCount ?? 0),
-      };
-    }
+    // If the stream never carried usage, omitting it is better than inventing one.
+    void usageSent;
     yield { type: 'done' };
   }
 

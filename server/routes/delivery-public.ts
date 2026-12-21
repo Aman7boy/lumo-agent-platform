@@ -327,14 +327,14 @@ deliveryPublicRouter.get(
   '/whatsapp/:key',
   asyncHandler(async (req, res) => {
     const channel = await resolveChannelByKey(req.params.key);
-    if (!channel || channel.channel !== 'whatsapp' || !channel.secretEnc) throw ApiError.notFound('Unknown WhatsApp webhook');
-    const { decryptSecret } = await import('../lib/crypto.js');
-    const credentials = JSON.parse(decryptSecret(channel.secretEnc));
+    if (!channel || channel.channel !== 'whatsapp') throw ApiError.notFound('Unknown WhatsApp webhook');
+    const { readWhatsAppCredentials } = await import('../services/delivery.js');
+    const credentials = await readWhatsAppCredentials(channel);
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
     if (mode !== 'subscribe' || typeof token !== 'string' || token !== credentials.verifyToken) {
-      throw ApiError.forbidden('WhatsApp verification failed');
+      throw ApiError.forbidden('WhatsApp verification failed.', 'whatsapp_verification_failed');
     }
     res.status(200).send(String(challenge ?? ''));
   }),

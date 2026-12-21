@@ -16,7 +16,7 @@ import {
   updateMemberRole,
   updateOrganization,
 } from '../services/organizations.js';
-import { config } from '../config.js';
+import { publicBaseUrl } from '../lib/base-url.js';
 
 export const orgsRouter = Router();
 
@@ -33,8 +33,14 @@ orgsRouter.get(
 orgsRouter.post(
   '/',
   asyncHandler(async (req, res) => {
-    const input = z.object({ name: z.string().min(2).max(80) }).parse(req.body);
-    const org = await createOrganization(req.auth.user!.id, input.name);
+    const input = z
+      .object({
+        name: z.string().min(2).max(80),
+        type: z.enum(['individual', 'business', 'agency']).optional(),
+        parentWorkspaceId: z.string().uuid().optional(),
+      })
+      .parse(req.body);
+    const org = await createOrganization(req.auth.user!.id, input.name, { type: input.type, parentWorkspaceId: input.parentWorkspaceId ?? null });
     const workspaces = await listMemberships(req.auth.user!.id);
     res.status(201).json({ organization: org, workspaces });
   }),
@@ -116,7 +122,7 @@ orgsRouter.post(
     const invite = await inviteMember(req.auth.orgId!, req.auth.user!.id, input.email, input.role);
     res.status(201).json({
       invitation: invite,
-      inviteUrl: `${config.appUrl.replace(/\/$/, '')}/invite/${invite.token}`,
+      inviteUrl: `${publicBaseUrl()}/invite/${invite.token}`,
       note: 'No email provider is configured, so share this link directly. It expires in 7 days.',
     });
   }),

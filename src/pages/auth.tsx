@@ -12,13 +12,13 @@ import {
   Sparkles,
   Workflow,
 } from 'lucide-react';
-import { api, storeOrgId } from '../lib/api';
+import { api, forgetCsrfToken, rememberCsrfToken, storeOrgId } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useBrandName } from '../lib/brand';
-import { Button, Field, Input, cn } from '../components/ui';
+import { Button, Field, Input, ThemeToggle, cn } from '../components/ui';
 import { Logo } from '../components/layout';
 
-function AuthShell({
+export function AuthShell({
   title,
   subtitle,
   children,
@@ -30,21 +30,18 @@ function AuthShell({
   footer?: ReactNode;
 }) {
   return (
-    <div className="grid min-h-dvh bg-ink lg:grid-cols-[1fr_1.05fr]">
-      <div className="relative hidden overflow-hidden border-r border-line bg-[#FAFAFA] p-10 lg:flex lg:flex-col">
-        <div className="pointer-events-none absolute inset-0 grid-lines opacity-30" />
-        <div
-          className="pointer-events-none absolute -left-20 top-1/3 h-72 w-72 rounded-full opacity-25 blur-[100px]"
-          style={{ background: 'radial-gradient(circle, #111111, transparent 70%)' }}
-        />
-        <Link to="/" className="relative">
+    <div className="grid min-h-dvh bg-canvas lg:grid-cols-[1fr_1.05fr]">
+      <div className="relative hidden overflow-hidden bg-primary p-10 text-on-primary lg:flex lg:flex-col">
+        <div className="pointer-events-none absolute inset-0 grid-lines-dark opacity-40 [mask-image:radial-gradient(ellipse_70%_60%_at_50%_40%,black,transparent)]" />
+        <div className="pointer-events-none absolute -left-24 top-1/3 h-80 w-80 rounded-full bg-on-primary/10 blur-[120px]" />
+        <Link to="/" className="relative text-white dark:text-white">
           <Logo />
         </Link>
-        <div className="relative mt-auto max-w-md">
-          <h2 className="text-3xl font-semibold leading-tight tracking-tight text-fg">
-            One workspace for every agent you build.
+        <div className="relative mt-auto max-w-md animate-rise-in">
+          <h2 className="text-4xl font-semibold leading-[1.08] tracking-[-0.03em] text-on-primary">
+            One workspace for every <span className="font-display font-normal italic">agent</span> you build.
           </h2>
-          <p className="mt-3 text-[13px] leading-relaxed text-muted">
+          <p className="mt-4 text-[14px] leading-relaxed text-on-primary/70">
             Bring your own provider keys, attach real tools, index your own documents and deploy to any channel — with tenant
             isolation enforced in the database, not the UI.
           </p>
@@ -56,8 +53,8 @@ function AuthShell({
               { icon: <Workflow className="h-3.5 w-3.5" />, text: 'Scheduled and webhook automations' },
               { icon: <ShieldCheck className="h-3.5 w-3.5" />, text: 'Encrypted credentials, audit logs' },
             ].map((item) => (
-              <li key={item.text} className="flex items-center gap-2.5 text-[13px] text-muted">
-                <span className="flex h-6 w-6 items-center justify-center rounded-md border border-primary/25 bg-primary/[0.07] text-primary">
+              <li key={item.text} className="flex items-center gap-3 text-[13.5px] text-on-primary/80">
+                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-on-primary text-primary shadow-sm">
                   {item.icon}
                 </span>
                 {item.text}
@@ -65,18 +62,21 @@ function AuthShell({
             ))}
           </ul>
         </div>
-        <p className="relative mt-10 font-mono text-[10.5px] uppercase tracking-widest text-muted/60">
+        <p className="relative mt-10 font-mono text-[10.5px] uppercase tracking-[0.18em] text-on-primary/40">
           Multi-tenant · RLS enforced · Provider agnostic
         </p>
       </div>
 
-      <div className="flex flex-col px-5 py-8 sm:px-10">
+      <div className="relative flex flex-col px-5 py-8 sm:px-10 lg:bg-surface">
+        <div className="absolute right-5 top-5 sm:right-10">
+          <ThemeToggle />
+        </div>
         <div className="lg:hidden">
           <Link to="/">
             <Logo />
           </Link>
         </div>
-        <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-10">
+        <div className="animate-fade-up mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-10">
           <h1 className="text-2xl font-semibold tracking-tight text-fg">{title}</h1>
           <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{subtitle}</p>
           <div className="mt-7">{children}</div>
@@ -87,7 +87,7 @@ function AuthShell({
   );
 }
 
-function FormError({ message }: { message: string | null }) {
+export function FormError({ message }: { message: string | null }) {
   if (!message) return null;
   return (
     <div className="rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-[12.5px] leading-relaxed text-danger">
@@ -103,6 +103,8 @@ export function LoginPage() {
   const brandName = useBrandName();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [challenge, setChallenge] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -116,11 +118,18 @@ export function LoginPage() {
     event.preventDefault();
     setLoading(true);
     setError(null);
+    forgetCsrfToken();
     try {
-      const result = await api<{ currentOrgId: string | null }>('/auth/login', {
-        method: 'POST',
-        body: { email: email.trim(), password },
-      });
+      const result = await api<{ currentOrgId?: string | null; mfaRequired?: boolean; challengeToken?: string; csrfToken?: string }>(
+        '/auth/login',
+        { method: 'POST', body: { email: email.trim(), password } },
+      );
+      if (result.mfaRequired) {
+        setChallenge(result.challengeToken ?? null);
+        setError(null);
+        return;
+      }
+      if (result.csrfToken) rememberCsrfToken(result.csrfToken);
       if (result.currentOrgId) storeOrgId(result.currentOrgId);
       await refresh();
       navigate(next, { replace: true });
@@ -130,6 +139,68 @@ export function LoginPage() {
       setLoading(false);
     }
   };
+
+  const verifySecondFactor = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!challenge) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api<{ currentOrgId: string | null; csrfToken?: string }>('/auth/mfa/challenge', {
+        method: 'POST',
+        body: { challengeToken: challenge, code: code.trim() },
+      });
+      if (result.csrfToken) rememberCsrfToken(result.csrfToken);
+      if (result.currentOrgId) storeOrgId(result.currentOrgId);
+      await refresh();
+      navigate(next, { replace: true });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (challenge) {
+    return (
+      <AuthShell
+        title="Two-factor authentication"
+        subtitle={`Enter the code from your authenticator app to finish signing in to ${brandName}.`}
+        footer={
+          <button
+            type="button"
+            className="font-medium text-primary hover:underline"
+            onClick={() => {
+              setChallenge(null);
+              setCode('');
+              setError(null);
+            }}
+          >
+            Use a different account
+          </button>
+        }
+      >
+        <form onSubmit={verifySecondFactor} className="space-y-4">
+          <Field label="Authentication code" htmlFor="totp" description="6-digit code, or one of your recovery codes.">
+            <Input
+              id="totp"
+              value={code}
+              onChange={(event) => setCode(event.target.value)}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              required
+              placeholder="123456"
+            />
+          </Field>
+          <FormError message={error} />
+          <Button type="submit" variant="primary" className="w-full" loading={loading}>
+            Verify and sign in
+          </Button>
+        </form>
+      </AuthShell>
+    );
+  }
 
   return (
     <AuthShell
@@ -167,6 +238,11 @@ export function LoginPage() {
             placeholder="••••••••"
           />
         </Field>
+        <div className="flex justify-end">
+          <Link to="/forgot-password" className="text-[11.5px] font-medium text-primary hover:underline">
+            Forgot password?
+          </Link>
+        </div>
         <FormError message={error} />
         <Button type="submit" variant="primary" className="w-full" loading={loading}>
           Sign in
@@ -194,8 +270,9 @@ export function RegisterPage() {
     event.preventDefault();
     setLoading(true);
     setError(null);
+    forgetCsrfToken();
     try {
-      const result = await api<{ currentOrgId: string | null }>('/auth/register', {
+      const result = await api<{ currentOrgId: string | null; csrfToken?: string }>('/auth/register', {
         method: 'POST',
         body: {
           name: form.name.trim(),
@@ -204,6 +281,7 @@ export function RegisterPage() {
           workspaceName: form.workspaceName.trim() || undefined,
         },
       });
+      if (result.csrfToken) rememberCsrfToken(result.csrfToken);
       if (result.currentOrgId) storeOrgId(result.currentOrgId);
       await refresh();
       navigate('/app', { replace: true });
@@ -305,7 +383,7 @@ export function OnboardingPage() {
   };
 
   return (
-    <div className="min-h-dvh bg-ink">
+    <div className="min-h-dvh bg-canvas">
       <div className="mx-auto max-w-2xl px-5 py-14">
         <Link to="/">
           <Logo />
@@ -363,7 +441,7 @@ export function OnboardingPage() {
             { icon: <Bot className="h-3.5 w-3.5" />, title: 'Agents', body: 'Build from a template or scratch.' },
             { icon: <ShieldCheck className="h-3.5 w-3.5" />, title: 'Isolation', body: 'PostgreSQL RLS per workspace.' },
           ].map((item) => (
-            <div key={item.title} className="rounded-lg border border-line bg-[#FFFFFF] p-3">
+            <div key={item.title} className="rounded-lg border border-line bg-surface p-3">
               <span className="text-primary">{item.icon}</span>
               <p className="mt-2 text-[12px] font-medium text-fg">{item.title}</p>
               <p className="mt-0.5 text-[11px] text-muted">{item.body}</p>
@@ -455,7 +533,7 @@ export function InvitePage() {
             </p>
           ) : !me?.user ? (
             <div className="space-y-2">
-              <div className={cn('rounded-lg border border-line bg-[#FFFFFF] px-3 py-2 text-[12.5px] text-muted')}>
+              <div className={cn('rounded-lg border border-line bg-surface px-3 py-2 text-[12.5px] text-muted')}>
                 Sign in with <span className="text-fg">{invite.email}</span> to accept this invitation.
               </div>
               <div className="flex gap-2">

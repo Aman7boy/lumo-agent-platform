@@ -112,7 +112,7 @@ export async function recordUsage(
 }
 
 function limitError(plan: string, what: string) {
-  return ApiError.forbidden(`The ${plan} plan limit for ${what} has been reached. Upgrade the workspace to continue.`);
+  return ApiError.forbidden(`The ${plan} plan limit for ${what} has been reached. Upgrade the workspace to continue.`, 'plan_limit');
 }
 
 export async function assertCanAddAgent(orgId: string): Promise<void> {
@@ -148,6 +148,7 @@ export async function assertTokenBudget(orgId: string): Promise<void> {
   if (usage.tokensTotal >= plan.monthlyTokenLimit) {
     throw ApiError.forbidden(
       `Monthly token limit reached (${usage.tokensTotal.toLocaleString()} of ${plan.monthlyTokenLimit.toLocaleString()}). Upgrade the plan to keep chatting.`,
+      'plan_limit_tokens',
     );
   }
 }
@@ -157,6 +158,6 @@ export async function assertToolBudget(orgId: string): Promise<void> {
   if (plan.monthlyToolLimit === null) return;
   const usage = await getUsageSummary(orgId);
   if (usage.toolExecutions >= plan.monthlyToolLimit) {
-    throw ApiError.forbidden(`Monthly tool execution limit reached (${plan.monthlyToolLimit}).`);
+    throw ApiError.forbidden(`Monthly tool execution limit reached (${plan.monthlyToolLimit}).`, 'plan_limit_tools');
   }
 }

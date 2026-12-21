@@ -22,11 +22,18 @@ export const PERMISSIONS = [
   'knowledge.read',
   'knowledge.write',
   'knowledge.delete',
+  'document.read',
+  'document.write',
+  'document.delete',
   'tool.read',
   'tool.write',
   'tool.approve',
   'integration.read',
   'integration.write',
+  'integration.connect',
+  'integration.disconnect',
+  'agent.tool_permissions',
+  'agent.integration_permissions',
   'conversation.read',
   'conversation.write',
   'conversation.delete',
@@ -39,6 +46,8 @@ export const PERMISSIONS = [
   'apikey.write',
   'webhook.read',
   'webhook.write',
+  'application.read',
+  'application.write',
   'usage.read',
   'audit.read',
 ] as const;
@@ -53,6 +62,7 @@ const READ_ONLY: Permission[] = [
   'voice.read',
   'agent.read',
   'knowledge.read',
+  'document.read',
   'tool.read',
   'integration.read',
   'conversation.read',
@@ -60,6 +70,7 @@ const READ_ONLY: Permission[] = [
   'deployment.read',
   'apikey.read',
   'webhook.read',
+  'application.read',
   'usage.read',
 ];
 
@@ -69,6 +80,7 @@ const MEMBER: Permission[] = [
   'agent.write',
   'conversation.write',
   'knowledge.write',
+  'document.write',
   'workflow.run',
 ];
 
@@ -76,9 +88,12 @@ const AGENT_MANAGER: Permission[] = [
   ...MEMBER,
   'agent.delete',
   'knowledge.delete',
+  'document.delete',
   'tool.write',
   'tool.approve',
   'integration.write',
+  'agent.tool_permissions',
+  'agent.integration_permissions',
   'workflow.write',
   'deployment.write',
   'apikey.write',
@@ -89,12 +104,15 @@ const AGENT_MANAGER: Permission[] = [
 
 const ADMIN: Permission[] = [
   ...AGENT_MANAGER,
+  'integration.connect',
+  'integration.disconnect',
   'org.update',
   'member.invite',
   'member.update',
   'member.remove',
   'billing.manage',
   'provider.write',
+  'application.write',
   'audit.read',
 ];
 
@@ -115,9 +133,22 @@ export function hasPermission(role: OrgRole | null, permission: Permission): boo
   return permissionsFor(role).includes(permission);
 }
 
+/** OWNER and ADMIN only: starting or ending an outside OAuth authorization. */
+export function canAuthorizeConnection(role: OrgRole | null): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
 export function assertPermission(role: OrgRole | null, permission: Permission): void {
   if (!hasPermission(role, permission)) {
-    throw ApiError.forbidden(`Your role does not allow ${permission.replace('.', ' ')}`);
+    const reason = role
+      ? `permission_denied_${permission.replace('.', '_')}`
+      : 'permission_denied_no_workspace';
+    throw ApiError.forbidden(
+      role
+        ? `Your role (${role.replaceAll('_', ' ')}) does not allow ${permission.replace('.', ' ')}. Ask a workspace owner or admin to change your role.`
+        : `No workspace is selected, so this action is not allowed. Select a workspace and try again.`,
+      reason,
+    );
   }
 }
 

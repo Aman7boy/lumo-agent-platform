@@ -1,0 +1,32 @@
+# Local/production compose for the existing API + web image.
+# Neon PostgreSQL is external (DATABASE_URL); Redis is optional until the
+# BullMQ worker split lands, and is provided here for that migration.
+services:
+  app:
+    build: .
+    ports:
+      - "4000:4000"
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      APP_URL: ${APP_URL:?set APP_URL}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      MASTER_KEY: ${MASTER_KEY:?set MASTER_KEY}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
+      DATA_DIR: /data
+    volumes:
+      - lumo-data:/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["queue"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+volumes:
+  lumo-data:
+  redis-data:

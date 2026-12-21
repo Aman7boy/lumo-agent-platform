@@ -1,14 +1,19 @@
 const ORG_STORAGE_KEY = 'nexus.currentOrg';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export class ApiError extends Error {
   status: number;
   code: string;
+  reason: string;
+  requestId: string | null;
   details?: unknown;
 
-  constructor(status: number, message: string, code = 'error', details?: unknown) {
+  constructor(status: number, message: string, code = 'error', details?: unknown, reason?: string, requestId?: string | null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.reason = reason ?? code;
+    this.requestId = requestId ?? null;
     this.details = details;
   }
 }
@@ -30,7 +35,28 @@ export function storeOrgId(orgId: string | null) {
   }
 }
 
-function csrfToken(): string {
+/**
+ * CSRF token, held in memory from the last auth response (`/api/auth/me`,
+ * login or register) rather than read from `document.cookie`. The server
+ * derives the expected value from the session token, so the `nexus_csrf`
+ * cookie is no longer load-bearing: if the browser drops it (privacy
+ * settings, preview frames), mutations keep working. `refreshCsrfCookie()`
+ * re-fetches `/api/auth/me` to refill this after a `csrf_failed`.
+ */
+let cachedCsrfToken = '';
+
+export function rememberCsrfToken(token: string | null | undefined): void {
+  if (token) cachedCsrfToken = token;
+}
+
+export function forgetCsrfToken(): void {
+  cachedCsrfToken = '';
+}
+
+export function csrfToken(): string {
+  if (cachedCsrfToken) return cachedCsrfToken;
+  // Legacy fallback: a tab that has not seen an auth response yet (e.g. a
+  // full reload straight into a mutation) still finds the cookie.
   const match = document.cookie.split('; ').find((cookie) => cookie.startsWith('nexus_csrf='));
   return match ? decodeURIComponent(match.split('=').slice(1).join('=')) : '';
 }
@@ -43,15 +69,83 @@ interface RequestOptions {
   formData?: FormData;
 }
 
+/** Error code of a 403 response, read from a clone so the caller can still use the body. */
+async function responseErrorCode(response: Response): Promise<string | null> {
+  if (response.status !== 403) return null;
+  try {
+    return errorCode(JSON.parse(await response.clone().text()));
+  } catch {
+    return null;
+  }
+}
+
 /** True when the server rejected a workspace id this account no longer has. */
 async function isUnknownOrgResponse(response: Response): Promise<boolean> {
-  if (response.status !== 403) return false;
+  return (await responseErrorCode(response)) === 'unknown_org';
+}
+
+/**
+ * Whether the browser still holds the CSRF cookie this tab expects. A browser
+ * can drop the cookie (privacy setting, expired session cookie in a preview
+ * frame) while the session itself stays valid, which used to make every
+ * mutation fail with 403 until a full reload. `/api/auth/me` re-issues the
+ * cookie when it is missing, so the caller can retry once afterwards.
+ */
+async function refreshCsrfCookie(): Promise<void> {
+  forgetCsrfToken();
   try {
-    const body = await response.clone().json();
-    return body?.error?.code === 'unknown_org';
+    const response = await fetch('/api/auth/me', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'x-requested-with': 'csrf-refresh' },
+    });
+    const data = await response.json().catch(() => null);
+    rememberCsrfToken((data as { csrfToken?: string | null } | null)?.csrfToken);
   } catch {
-    return false;
+    /* offline; the retry will surface the real error */
   }
+}
+
+export async function refreshCsrfToken(): Promise<boolean> {
+  const before = csrfToken();
+  forgetCsrfToken();
+  await refreshCsrfCookie();
+  // /refresh re-reads /api/auth/me, which returns the derived token for the
+  // current session cookie. If that call failed, keep the old value pattern
+  // empty so the retry surfaces the real error once.
+  return csrfToken() !== before || Boolean(csrfToken());
+}
+
+async function sendWithRecovery<T>(
+  send: (orgId: string | null) => Promise<Response>,
+  isMutation: boolean,
+): Promise<Response> {
+  const requestedOrg = getStoredOrgId();
+  let response = await send(requestedOrg);
+  if (requestedOrg && (await isUnknownOrgResponse(response))) {
+    // The stored workspace was revoked or never belonged to this account: drop
+    // it and retry once so the app falls back to the current workspace.
+    storeOrgId(null);
+    response = await send(null);
+  }
+  if (isMutation && (await responseErrorCode(response)) === 'csrf_failed') {
+    // Only non-safe methods are sent with a CSRF token, so only they can fail this way.
+    await refreshCsrfToken();
+    response = await send(getStoredOrgId());
+    // A second pass covers a stale token held from an earlier session (for
+    // example after signing in again in the same tab), where the first
+    // refresh returned a token the server then rejected as stale in flight.
+    if ((await responseErrorCode(response)) === 'csrf_failed') {
+      await refreshCsrfToken();
+      response = await send(getStoredOrgId());
+    }
+  }
+  return response as Response & T;
+}
+
+function errorCode(data: unknown): string | null {
+  const code = (data as { error?: { code?: unknown } } | null)?.error?.code;
+  return typeof code === 'string' ? code : null;
 }
 
 export async function api<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -65,7 +159,7 @@ export async function api<T = any>(path: string, options: RequestOptions = {}): 
   const send = (orgId: string | null): Promise<Response> => {
     const headers: Record<string, string> = { ...(options.headers ?? {}) };
     if (orgId) headers['x-org-id'] = orgId;
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) headers['x-csrf-token'] = csrfToken();
+    if (!SAFE_METHODS.has(method)) headers['x-csrf-token'] = csrfToken();
     if (options.body !== undefined && !options.formData) headers['content-type'] = 'application/json';
     return fetch(`/api${path}`, {
       method,
@@ -76,31 +170,34 @@ export async function api<T = any>(path: string, options: RequestOptions = {}): 
     });
   };
 
-  const requestedOrg = getStoredOrgId();
-  let response = await send(requestedOrg);
-  if (requestedOrg && (await isUnknownOrgResponse(response))) {
-    // The stored workspace was revoked or never belonged to this account: drop
-    // it and retry once so the app falls back to the current workspace.
-    storeOrgId(null);
-    response = await send(null);
-  }
+  const response = await sendWithRecovery<Response>(send, !SAFE_METHODS.has(method));
 
   const text = await response.text();
-  let data: any = null;
-  if (text) {
+  const parse = () => {
+    if (!text) return null;
     try {
-      data = JSON.parse(text);
+      return JSON.parse(text);
     } catch {
-      data = text;
+      return text;
     }
-  }
+  };
+  const data = parse();
   if (!response.ok) {
-    const error = data?.error;
+    const error = data && typeof data === 'object' ? data.error : undefined;
+    const plainText =
+      typeof data === 'string' && data.trim() ? data.trim().split('\n')[0].slice(0, 300) : null;
+    const fallback = plainText
+      ? plainText
+      : response.status >= 502 && response.status <= 504
+        ? `The server is not reachable right now (${response.status}). It may be restarting. Try again in a moment.`
+        : `Request failed (${response.status})`;
     throw new ApiError(
       response.status,
-      error?.message ?? `Request failed (${response.status})`,
+      error?.message ?? fallback,
       error?.code ?? 'error',
       error?.details,
+      error?.reason ?? error?.code ?? 'error',
+      error?.requestId ?? response.headers.get('x-request-id'),
     );
   }
   return data as T;
@@ -131,12 +228,7 @@ export async function streamChat(
     });
   };
 
-  const requestedOrg = getStoredOrgId();
-  let response = await send(requestedOrg);
-  if (requestedOrg && (await isUnknownOrgResponse(response))) {
-    storeOrgId(null);
-    response = await send(null);
-  }
+  const response = await sendWithRecovery<Response>(send, true);
 
   if (!response.ok) {
     const text = await response.text();
@@ -144,9 +236,18 @@ export async function streamChat(
     try {
       message = JSON.parse(text)?.error?.message ?? message;
     } catch {
-      /* ignore */
+      if (response.status >= 502 && response.status <= 504) {
+        message = `The server is not reachable right now (${response.status}). It may be restarting. Try again in a moment.`;
+      }
     }
-    throw new ApiError(response.status, message);
+    let code = 'error'; let reason = 'error'; let requestId: string | null = null;
+    try {
+      const parsed = JSON.parse(text);
+      code = parsed?.error?.code ?? code;
+      reason = parsed?.error?.reason ?? parsed?.error?.code ?? reason;
+      requestId = parsed?.error?.requestId ?? null;
+    } catch { /* keep fallback message */ }
+    throw new ApiError(response.status, message, code, undefined, reason, requestId);
   }
   if (!response.body) return;
 
