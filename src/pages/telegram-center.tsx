@@ -55,7 +55,7 @@ import {
 } from '../../shared/telegram';
 import { TELEGRAM_LANGUAGE_LABELS, TELEGRAM_LANGUAGES, type TelegramLanguage } from '../../shared/telegram-i18n';
 
-type Tab = 'overview' | 'bots' | 'users' | 'menu' | 'skills' | 'access' | 'activity';
+type Tab = 'overview' | 'bots' | 'configuration' | 'users' | 'menu' | 'skills' | 'access' | 'activity';
 
 interface TelegramBot {
   id: string;
@@ -65,12 +65,18 @@ interface TelegramBot {
   username: string;
   displayName: string;
   tokenHint: string | null;
+  webhookSecretHint?: string | null;
   defaultLanguage: string;
   welcomeMessage: string | null;
   status: string;
+  enabled?: boolean;
+  mode?: string;
   webhookStatus: string;
   webhookUrl: string | null;
+  webhookUrlOverride?: string | null;
+  configuredWebhookUrl?: string | null;
   webhookCheckedAt: string | null;
+  lastSuccessAt?: string | null;
   lastError: string | null;
   lastActivityAt: string | null;
   linkedUsers: number;
@@ -306,6 +312,25 @@ export default function TelegramCenterPage() {
     onError: (error) => push({ tone: 'error', title: 'Could not save', description: (error as Error).message }),
   });
 
+  const configMutation = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: Record<string, unknown> }) =>
+      api(`/telegram/bots/${id}/config`, { method: 'PUT', body }),
+    onSuccess: (result: any) => {
+      invalidate();
+      push({
+        tone: result.webhookRegistered === false ? 'error' : 'success',
+        title: 'Configuration saved',
+        description:
+          result.webhookRegistered === false
+            ? result.webhookError ?? 'Telegram did not confirm the webhook.'
+            : result.webhookRegistered === true
+              ? 'Telegram confirmed the webhook with getWebhookInfo.'
+              : 'Settings saved. The webhook registration was not changed.',
+      });
+    },
+    onError: (error) => push({ tone: 'error', title: 'Could not save configuration', description: (error as Error).message }),
+  });
+
   const testMutation = useMutation({
     mutationFn: (id: string) => api<{ ok: boolean; error: string | null; webhook: any }>(`/telegram/bots/${id}/test`, { method: 'POST', body: {} }),
     onSuccess: (result) => {
@@ -504,6 +529,7 @@ export default function TelegramCenterPage() {
         tabs={[
           { id: 'overview' as const, label: 'Overview' },
           { id: 'bots' as const, label: 'Bot management' },
+          { id: 'configuration' as const, label: 'Configuration' },
           { id: 'users' as const, label: 'Linked users' },
           { id: 'menu' as const, label: 'Menu builder' },
           { id: 'skills' as const, label: 'Skills' },
@@ -588,6 +614,16 @@ export default function TelegramCenterPage() {
                 <p className="text-sm text-muted">Select a bot to manage it.</p>
               </CardBody>
             </Card>
+          ) : tab === 'configuration' ? (
+            <ConfigurationTab
+              key={selected.id}
+              bot={selected}
+              canWrite={can('deployment.write')}
+              saving={configMutation.isPending}
+              testing={testMutation.isPending}
+              onSave={(body) => configMutation.mutate({ id: selected.id, body })}
+              onTest={() => testMutation.mutate(selected.id)}
+            />
           ) : tab === 'bots' ? (
             <BotTab
               bot={selected}
@@ -1597,6 +1633,163 @@ function CheckRow({ ok, label }: { ok: boolean; label: string }) {
       </span>
       <span className={ok ? 'text-fg' : 'text-muted'}>{label}</span>
     </li>
+  );
+}
+
+function ConfigurationTab({
+  bot,
+  canWrite,
+  saving,
+  testing,
+  onSave,
+  onTest,
+}: {
+  bot: TelegramBot;
+  canWrite: boolean;
+  saving: boolean;
+  testing: boolean;
+  onSave: (body: Record<string, unknown>) => void;
+  onTest: () => void;
+}) {
+  const effectiveUrl = bot.webhookUrl ?? bot.configuredWebhookUrl ?? 'Not registered';
+  return (
+    <div className="grid gap-5 lg:grid-cols-[1.3fr_1fr]">
+      <Card>
+        <CardHeader
+          title="Telegram configuration"
+          description="Credentials are encrypted on the server and never returned to this page. Leave a secret field empty to keep its current value."
+        />
+        <CardBody>
+          <form
+            className="space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const form = new FormData(event.currentTarget);
+              const botToken = String(form.get('botToken') ?? '').trim();
+              const webhookSecret = String(form.get('webhookSecret') ?? '').trim();
+              const webhookUrl = String(form.get('webhookUrl') ?? '').trim();
+              const enabled = String(form.get('enabled') ?? 'true') === 'true';
+              const body: Record<string, unknown> = { enabled };
+              if (botToken) body.botToken = botToken;
+              if (webhookSecret) body.webhookSecret = webhookSecret;
+              if (webhookUrl !== (bot.webhookUrlOverride ?? '')) body.webhookUrl = webhookUrl || null;
+              onSave(body);
+            }}
+          >
+            <Field
+              label="Bot token"
+              description={
+                bot.tokenHint
+                  ? `Saved token: ${bot.tokenHint}. Paste a new token only to replace it.`
+                  : 'Issued by @BotFather.'
+              }
+            >
+              <Input
+                name="botToken"
+                type="password"
+                autoComplete="off"
+                placeholder="Leave empty to keep the current token"
+                disabled={!canWrite}
+              />
+            </Field>
+            <Field
+              label="Webhook secret"
+              description="Telegram sends this value in X-Telegram-Bot-Api-Secret-Token. Use 1 to 256 characters: letters, numbers, _ and -."
+            >
+              <Input
+                name="webhookSecret"
+                type="password"
+                autoComplete="off"
+                placeholder={
+                  bot.webhookSecretHint
+                    ? `Saved secret: ${bot.webhookSecretHint}. Leave empty to keep it.`
+                    : 'Paste your generated webhook secret'
+                }
+                disabled={!canWrite}
+              />
+            </Field>
+            <Field
+              label="Webhook URL"
+              description={`Optional. Leave empty to use the automatic endpoint: ${bot.configuredWebhookUrl ?? 'automatic'}`}
+            >
+              <Input
+                name="webhookUrl"
+                defaultValue={bot.webhookUrlOverride ?? ''}
+                placeholder={bot.configuredWebhookUrl ?? 'https://your-domain/api/public/telegram-center/…'}
+                disabled={!canWrite}
+              />
+            </Field>
+            <Field label="Telegram enabled" description="A disabled bot ignores updates. The webhook registration is kept.">
+              <Select name="enabled" defaultValue={bot.status === 'active' ? 'true' : 'false'} disabled={!canWrite}>
+                <option value="true">Enabled</option>
+                <option value="false">Disabled</option>
+              </Select>
+            </Field>
+            {canWrite ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                <Button type="button" variant="ghost" icon={<RefreshCw className="h-3.5 w-3.5" />} loading={testing} onClick={onTest}>
+                  Test connection
+                </Button>
+                <Button type="submit" variant="primary" loading={saving}>
+                  Save configuration
+                </Button>
+              </div>
+            ) : null}
+          </form>
+        </CardBody>
+      </Card>
+
+      <div className="space-y-5">
+        <Card>
+          <CardHeader title="Status" description="Values read from the saved bot record and the Telegram Bot API check." />
+          <CardBody className="space-y-3 text-[12.5px]">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Bot identity</span>
+              <span className="text-right font-mono text-fg">
+                @{bot.username} · {bot.telegramBotId}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Bot mode</span>
+              <Badge tone="neutral">{bot.mode === 'platform' ? 'Platform-managed' : 'Organization-owned'}</Badge>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Telegram enabled</span>
+              <Badge tone={bot.status === 'active' ? 'success' : 'warning'}>
+                {bot.status === 'active' ? 'Enabled' : 'Disabled'}
+              </Badge>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Webhook status</span>
+              <Badge tone={bot.webhookStatus === 'registered' ? 'success' : bot.webhookStatus === 'failed' ? 'danger' : 'warning'}>
+                {bot.webhookStatus}
+              </Badge>
+            </div>
+            <div className="flex items-start justify-between gap-3">
+              <span className="shrink-0 text-muted">Webhook URL</span>
+              <span className="break-all text-right font-mono text-[11px] text-fg">{effectiveUrl}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Last webhook check</span>
+              <span className="text-fg">{bot.webhookCheckedAt ? timeAgo(bot.webhookCheckedAt) : 'never'}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Last successful webhook</span>
+              <span className="text-fg">{bot.lastSuccessAt ? formatDateTime(bot.lastSuccessAt) : 'No update processed yet'}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Token</span>
+              <span className="font-mono text-fg">{bot.tokenHint ?? '••••'}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-muted">Webhook secret</span>
+              <span className="font-mono text-fg">{bot.webhookSecretHint ?? '••••'}</span>
+            </div>
+            {bot.lastError ? <p className="rounded-md bg-danger/5 px-2 py-1.5 text-[11px] text-danger">{bot.lastError}</p> : null}
+          </CardBody>
+        </Card>
+      </div>
+    </div>
   );
 }
 

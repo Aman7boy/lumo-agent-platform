@@ -45,6 +45,14 @@ interface PlatformBotInfo {
   username?: string;
   displayName?: string;
   status?: string;
+  enabled?: boolean;
+  tokenHint?: string | null;
+  webhookSecretHint?: string | null;
+  webhookStatus?: string;
+  webhookUrl?: string | null;
+  configuredWebhookUrl?: string | null;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
 }
 
 interface PlatformEvent {
@@ -65,6 +73,7 @@ export default function AdminTelegramPage() {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [platformToken, setPlatformToken] = useState('');
+  const [platformSecret, setPlatformSecret] = useState('');
   const { push } = useToast();
   const queryClient = useQueryClient();
 
@@ -94,9 +103,11 @@ export default function AdminTelegramPage() {
   });
 
   const connectPlatformMutation = useMutation({
-    mutationFn: (botToken: string) => api('/admin/telegram/platform-bot', { method: 'POST', body: { botToken } }),
+    mutationFn: (input: { botToken: string; webhookSecret?: string }) =>
+      api('/admin/telegram/platform-bot', { method: 'POST', body: input }),
     onSuccess: (result: any) => {
       setPlatformToken('');
+      setPlatformSecret('');
       void queryClient.invalidateQueries({ queryKey: ['admin-platform-bot'] });
       void queryClient.invalidateQueries({ queryKey: ['admin-telegram-bots'] });
       push({
@@ -150,6 +161,22 @@ export default function AdminTelegramPage() {
               <Badge tone={platformQuery.data.available ? 'success' : 'warning'}>{platformQuery.data.status ?? 'unknown'}</Badge>
               <span className="font-medium">@{platformQuery.data.username}</span>
               <span className="text-[12px] text-muted">{platformQuery.data.displayName}</span>
+              {platformQuery.data.webhookStatus ? (
+                <Badge
+                  tone={
+                    platformQuery.data.webhookStatus === 'registered'
+                      ? 'success'
+                      : platformQuery.data.webhookStatus === 'failed'
+                        ? 'danger'
+                        : 'warning'
+                  }
+                >
+                  webhook: {platformQuery.data.webhookStatus}
+                </Badge>
+              ) : null}
+              {platformQuery.data.lastError ? (
+                <span className="max-w-[260px] truncate text-[11px] text-danger">{platformQuery.data.lastError}</span>
+              ) : null}
               <div className="ml-auto flex gap-1">
                 <Button size="sm" variant="ghost" loading={testPlatformMutation.isPending} onClick={() => testPlatformMutation.mutate()}>
                   Test connection
@@ -166,7 +193,12 @@ export default function AdminTelegramPage() {
             className="flex flex-wrap items-end gap-2"
             onSubmit={(event) => {
               event.preventDefault();
-              if (platformToken.trim()) connectPlatformMutation.mutate(platformToken.trim());
+              if (platformToken.trim()) {
+                connectPlatformMutation.mutate({
+                  botToken: platformToken.trim(),
+                  webhookSecret: platformSecret.trim() || undefined,
+                });
+              }
             }}
           >
             <div className="min-w-[240px] flex-1">
@@ -176,6 +208,21 @@ export default function AdminTelegramPage() {
                   onChange={(event) => setPlatformToken(event.target.value)}
                   autoComplete="off"
                   placeholder="123456789:AA…"
+                />
+              </Field>
+            </div>
+            <div className="min-w-[240px] flex-1">
+              <Field
+                label="Webhook secret"
+                hint="optional"
+                description="Leave empty to let Lumo generate one. Use 1 to 256 characters: letters, numbers, _ and -."
+              >
+                <Input
+                  value={platformSecret}
+                  onChange={(event) => setPlatformSecret(event.target.value)}
+                  type="password"
+                  autoComplete="off"
+                  placeholder={platformQuery.data?.webhookSecretHint ?? 'Leave empty to generate'}
                 />
               </Field>
             </div>

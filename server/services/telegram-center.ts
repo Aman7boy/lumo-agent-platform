@@ -72,13 +72,17 @@ interface BotRow {
   token_enc: string;
   token_hint: string | null;
   webhook_secret_enc: string;
+  webhook_secret_hint: string | null;
   webhook_url: string | null;
+  webhook_url_override: string | null;
   webhook_status: string;
+  webhook_checked_at: string | null;
   status: string;
   default_language: string;
   welcome_message: string | null;
   last_error: string | null;
   last_activity_at: string | null;
+  last_success_at: string | null;
   created_at: string;
 }
 
@@ -91,12 +95,17 @@ function publicBot(row: any) {
     username: row.username,
     displayName: row.display_name ?? row.username,
     tokenHint: row.token_hint,
+    webhookSecretHint: row.webhook_secret_hint ?? (row.webhook_secret_enc ? '••••' : null),
     defaultLanguage: row.default_language,
     welcomeMessage: row.welcome_message,
     status: row.status,
+    enabled: row.status === 'active',
     webhookStatus: row.webhook_status,
     webhookUrl: row.webhook_url,
+    webhookUrlOverride: row.webhook_url_override ?? null,
+    configuredWebhookUrl: row.webhook_url_override ?? defaultWebhookUrl(row.id),
     webhookCheckedAt: row.webhook_checked_at,
+    lastSuccessAt: row.last_success_at ?? null,
     lastError: row.last_error,
     lastActivityAt: row.last_activity_at,
     linkedUsers: Number(row.linked_users ?? 0),
@@ -119,6 +128,37 @@ async function telegramCall(method: string, token: string, body?: Record<string,
 
 function telegramError(data: any, status: number): string {
   return String(data?.description ?? `HTTP ${status}`);
+}
+
+/** Telegram requires HTTPS for webhooks and compares the secret header exactly. */
+function defaultWebhookUrl(botId: string): string {
+  return `${config.appUrl.replace(/\/+$/, '')}/api/public/telegram-center/${botId}`;
+}
+
+const WEBHOOK_SECRET_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+
+/** Telegram allows 1-256 characters from A-Z, a-z, 0-9, underscore and dash. */
+function assertWebhookSecret(raw: string): string {
+  const value = raw.trim();
+  if (!WEBHOOK_SECRET_PATTERN.test(value)) {
+    throw ApiError.badRequest(
+      'The webhook secret must be 1 to 256 characters. Use only letters, numbers, "_" and "-".',
+    );
+  }
+  return value;
+}
+
+function assertWebhookUrl(raw: string): string {
+  const value = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw ApiError.badRequest('Enter a valid webhook URL.');
+  }
+  if (parsed.protocol !== 'https:') throw ApiError.badRequest('The Telegram webhook URL must use HTTPS.');
+  if (value.length > 500) throw ApiError.badRequest('The webhook URL is too long.');
+  return value;
 }
 
 export async function sendMessage(
@@ -284,11 +324,12 @@ export async function connectBot(
     ]);
     if (!agent.rows.length) throw ApiError.notFound('Agent not found in this workspace');
 
+    const generatedSecret = randomToken(32);
     const { rows } = await q.query<{ id: string }>(
       `INSERT INTO telegram_bots
         (org_id, agent_id, telegram_bot_id, username, display_name, token_enc, token_hint,
-         webhook_secret_enc, status, default_language, welcome_message, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,$10,$11)
+         webhook_secret_enc, webhook_secret_hint, status, default_language, welcome_message, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,$11,$12)
        RETURNING id`,
       [
         orgId,
@@ -298,7 +339,8 @@ export async function connectBot(
         displayName,
         encryptSecret(token),
         maskSecret(token),
-        encryptSecret(randomToken(32)),
+        encryptSecret(generatedSecret),
+        maskSecret(generatedSecret),
         input.defaultLanguage ?? 'en',
         input.welcomeMessage?.trim() || null,
         userId,
@@ -351,7 +393,7 @@ export async function connectBot(
     registration = {
       ok: false,
       error: (error as Error).message,
-      webhookUrl: `${config.appUrl.replace(/\/$/, '')}/api/public/telegram-center/${created.id}`,
+      webhookUrl: defaultWebhookUrl(created.id),
     };
     await dbQuery('UPDATE telegram_bots SET webhook_status = $2, last_error = $3, updated_at = now() WHERE id = $1', [
       created.id,
@@ -374,7 +416,7 @@ export async function registerBotWebhook(orgId: string, botId: string, webhookUr
   if (!bot.agent_id) throw ApiError.badRequest('Assign an agent before you register the webhook.');
   const token = decryptSecret(bot.token_enc);
   const secret = decryptSecret(bot.webhook_secret_enc);
-  const url = webhookUrl ?? `${config.appUrl.replace(/\/$/, '')}/api/public/telegram-center/${bot.id}`;
+  const url = webhookUrl ?? bot.webhook_url_override ?? defaultWebhookUrl(bot.id);
   const response = await telegramCall('setWebhook', token, {
     url,
     secret_token: secret,
@@ -428,7 +470,7 @@ export async function testBot(orgId: string, botId: string) {
   const ok = Boolean(me.data?.ok);
   const infoOk = Boolean(info.data?.ok);
   const telegramUrl = String(info.data?.result?.url ?? '');
-  const expected = bot.webhook_url ?? `${config.appUrl.replace(/\/$/, '')}/api/public/telegram-center/${bot.id}`;
+  const expected = bot.webhook_url ?? bot.webhook_url_override ?? defaultWebhookUrl(bot.id);
   const webhookMatches = infoOk && telegramUrl === expected;
   const pending = Number(info.data?.result?.pending_update_count ?? 0);
   const lastError = info.data?.result?.last_error_message ?? null;
@@ -504,6 +546,111 @@ export async function rotateBotToken(orgId: string, userId: string, botId: strin
     webhookError = (error as Error).message;
   }
   return { ok: true, tokenHint: maskSecret(token), webhookRegistered, webhookError };
+}
+
+/**
+ * Saves the configuration fields shown in Integrations -> Telegram -> Configuration.
+ * Secrets are encrypted with the existing AES-256-GCM helper and never returned.
+ * The webhook is re-registered only when the token, secret or URL changed, so a
+ * plain enable/disable change does not call setWebhook again.
+ */
+export async function updateBotConfiguration(
+  orgId: string,
+  userId: string,
+  botId: string,
+  input: { botToken?: string; webhookSecret?: string; webhookUrl?: string | null; enabled?: boolean },
+) {
+  const bot = await getBotRow(orgId, botId);
+  const changed: string[] = [];
+  let tokenEnc: string | null = null;
+  let tokenHint: string | null = null;
+  let secretEnc: string | null = null;
+  let secretHint: string | null = null;
+  let webhookOverride: string | null = null;
+
+  if (input.botToken !== undefined && input.botToken.trim()) {
+    const token = input.botToken.trim();
+    if (!/^\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(token)) {
+      throw ApiError.badRequest('That does not look like a Telegram bot token. Copy the full token from @BotFather.');
+    }
+    const me = await telegramCall('getMe', token);
+    if (!me.data?.ok || !me.data?.result?.id) {
+      throw ApiError.badRequest(`Telegram rejected the bot token: ${telegramError(me.data, me.status)}`);
+    }
+    if (String(me.data.result.id) !== String(bot.telegram_bot_id)) {
+      throw ApiError.badRequest(
+        'The new token belongs to a different Telegram bot. Refusing to replace the identity.',
+      );
+    }
+    tokenEnc = encryptSecret(token);
+    tokenHint = maskSecret(token);
+    changed.push('botToken');
+  }
+  if (input.webhookSecret !== undefined && input.webhookSecret.trim()) {
+    const secret = assertWebhookSecret(input.webhookSecret);
+    secretEnc = encryptSecret(secret);
+    secretHint = maskSecret(secret);
+    changed.push('webhookSecret');
+  }
+  if (input.webhookUrl !== undefined) {
+    const raw = input.webhookUrl?.trim() ?? '';
+    webhookOverride = raw ? assertWebhookUrl(raw) : null;
+    changed.push('webhookUrl');
+  }
+  if (input.enabled !== undefined) changed.push('enabled');
+
+  if (!changed.length) throw ApiError.badRequest('Nothing to update.');
+
+  await withTenant({ orgId, userId }, async (q) => {
+    await q.query(
+      `UPDATE telegram_bots SET
+         token_enc = COALESCE($2, token_enc),
+         token_hint = COALESCE($3, token_hint),
+         token_updated_at = CASE WHEN $2::text IS NULL THEN token_updated_at ELSE now() END,
+         webhook_secret_enc = COALESCE($4, webhook_secret_enc),
+         webhook_secret_hint = COALESCE($5, webhook_secret_hint),
+         webhook_url_override = CASE WHEN $6::boolean THEN $7 ELSE webhook_url_override END,
+         status = CASE WHEN $8::boolean THEN $9 ELSE status END,
+         updated_at = now()
+       WHERE id = $1 AND org_id = $10`,
+      [
+        bot.id,
+        tokenEnc,
+        tokenHint,
+        secretEnc,
+        secretHint,
+        input.webhookUrl !== undefined,
+        webhookOverride,
+        input.enabled !== undefined,
+        input.enabled ? 'active' : 'paused',
+        orgId,
+      ],
+    );
+    await recordAudit(q, {
+      orgId,
+      actorUserId: userId,
+      action: 'telegram.config_updated',
+      resourceType: 'telegram_bot',
+      resourceId: bot.id,
+      metadata: { fields: changed },
+    });
+  });
+  await logActivity(orgId, bot.id, { actorUserId: userId, action: `config.updated:${changed.join(',')}` });
+
+  let webhookRegistered: boolean | null = null;
+  let webhookError: string | null = null;
+  const credentialsChanged = tokenEnc !== null || secretEnc !== null || input.webhookUrl !== undefined;
+  if (credentialsChanged) {
+    try {
+      await registerBotWebhook(orgId, bot.id);
+      webhookRegistered = true;
+    } catch (error) {
+      webhookRegistered = false;
+      webhookError = (error as Error).message;
+    }
+  }
+  const detail = await getBotDetail(orgId, bot.id);
+  return { ok: true, ...detail, webhookRegistered, webhookError };
 }
 
 export async function setBotStatus(orgId: string, userId: string, botId: string, status: 'active' | 'paused') {
@@ -687,12 +834,25 @@ export async function getPlatformBotInfo(orgId?: string) {
     username: bot.username,
     displayName: bot.display_name ?? bot.username,
     status: bot.status,
+    enabled: bot.status === 'active',
+    tokenHint: bot.token_hint,
+    webhookSecretHint: bot.webhook_secret_hint ?? (bot.webhook_secret_enc ? '••••' : null),
+    webhookStatus: bot.webhook_status,
+    webhookUrl: bot.webhook_url,
+    configuredWebhookUrl: bot.webhook_url_override ?? defaultWebhookUrl(bot.id),
+    webhookCheckedAt: bot.webhook_checked_at,
+    lastSuccessAt: bot.last_success_at ?? null,
+    lastError: bot.last_error,
     agents,
   };
 }
 
 /** Admin: connect the single Lumo platform-managed bot. */
-export async function connectPlatformBot(actorUserId: string, botToken: string) {
+export async function connectPlatformBot(
+  actorUserId: string,
+  botToken: string,
+  options: { webhookSecret?: string; webhookUrl?: string | null } = {},
+) {
   const token = botToken.trim();
   if (!/^\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(token)) {
     throw ApiError.badRequest('That does not look like a Telegram bot token. Copy the full token from @BotFather.');
@@ -715,24 +875,50 @@ export async function connectPlatformBot(actorUserId: string, botToken: string) 
   if (activePlatform && activePlatform.id !== existing?.id) {
     throw ApiError.conflict('A platform-managed bot is already connected. Disconnect it first.');
   }
-  const rawSecret = randomToken(32);
+  const providedSecret = options.webhookSecret?.trim() ? assertWebhookSecret(options.webhookSecret) : null;
+  const rawSecret = providedSecret ?? randomToken(32);
+  const webhookOverride = options.webhookUrl === undefined ? undefined : options.webhookUrl?.trim() ? assertWebhookUrl(options.webhookUrl) : null;
   const displayName = identity.first_name || identity.username;
   let botId: string;
   if (existing) {
     botId = existing.id;
     await dbQuery(
       `UPDATE telegram_bots SET token_enc = $2, token_hint = $3, token_updated_at = now(), username = $4,
-         display_name = $5, status = 'active', disconnected_at = NULL, updated_at = now() WHERE id = $1`,
-      [botId, encryptSecret(token), maskSecret(token), identity.username, displayName],
+         display_name = $5, status = 'active', disconnected_at = NULL,
+         webhook_secret_enc = COALESCE($6, webhook_secret_enc),
+         webhook_secret_hint = COALESCE($7, webhook_secret_hint),
+         webhook_url_override = CASE WHEN $8::boolean THEN $9 ELSE webhook_url_override END,
+         updated_at = now() WHERE id = $1`,
+      [
+        botId,
+        encryptSecret(token),
+        maskSecret(token),
+        identity.username,
+        displayName,
+        providedSecret ? encryptSecret(providedSecret) : null,
+        providedSecret ? maskSecret(providedSecret) : null,
+        options.webhookUrl !== undefined,
+        webhookOverride ?? null,
+      ],
     );
   } else {
     const inserted = await dbQuery<{ id: string }>(
       `INSERT INTO telegram_bots
         (org_id, agent_id, mode, telegram_bot_id, username, display_name, token_enc, token_hint,
-         webhook_secret_enc, status, default_language, created_by)
-       VALUES (NULL, NULL, 'platform', $1, $2, $3, $4, $5, $6, 'active', 'en', $7)
+         webhook_secret_enc, webhook_secret_hint, webhook_url_override, status, default_language, created_by)
+       VALUES (NULL, NULL, 'platform', $1, $2, $3, $4, $5, $6, $7, $8, 'active', 'en', $9)
        RETURNING id`,
-      [telegramBotId, identity.username, displayName, encryptSecret(token), maskSecret(token), encryptSecret(rawSecret), actorUserId],
+      [
+        telegramBotId,
+        identity.username,
+        displayName,
+        encryptSecret(token),
+        maskSecret(token),
+        encryptSecret(rawSecret),
+        maskSecret(rawSecret),
+        webhookOverride ?? null,
+        actorUserId,
+      ],
     );
     botId = inserted.rows[0]!.id;
   }
@@ -769,7 +955,7 @@ export async function connectPlatformBot(actorUserId: string, botToken: string) 
 async function registerPlatformWebhook(bot: BotRow) {
   const token = decryptSecret(bot.token_enc);
   const secret = decryptSecret(bot.webhook_secret_enc);
-  const url = `${config.appUrl.replace(/\/$/, '')}/api/public/telegram-center/${bot.id}`;
+  const url = bot.webhook_url_override ?? defaultWebhookUrl(bot.id);
   const response = await telegramCall('setWebhook', token, {
     url,
     secret_token: secret,
@@ -803,7 +989,7 @@ export async function testPlatformBot() {
   const token = decryptSecret(bot.token_enc);
   const me = await telegramCall('getMe', token);
   const info = await telegramCall('getWebhookInfo', token);
-  const expected = bot.webhook_url ?? `${config.appUrl.replace(/\/$/, '')}/api/public/telegram-center/${bot.id}`;
+  const expected = bot.webhook_url ?? bot.webhook_url_override ?? defaultWebhookUrl(bot.id);
   const url = String(info.data?.result?.url ?? '');
   return {
     ok: Boolean(me.data?.ok) && url === expected,
@@ -2906,6 +3092,15 @@ export async function receiveWebhook(botId: string, secret: string, update: any)
   if (!expected || !secret || !timingSafeEqualString(secret, expected)) {
     throw ApiError.forbidden('Invalid Telegram webhook secret.', 'webhook_secret_invalid');
   }
+  if (
+    !update ||
+    typeof update !== 'object' ||
+    Array.isArray(update) ||
+    !Number.isInteger(Number(update.update_id)) ||
+    Number(update.update_id) < 0
+  ) {
+    throw ApiError.badRequest('Malformed Telegram update.');
+  }
   if (bot.status !== 'active') return { ok: true, ignored: true };
   if (bot.org_id) {
     const availability = await getOrgAvailability(bot.org_id);
@@ -2973,7 +3168,7 @@ export async function processEvent(botId: string, eventId: string, update: any):
        WHERE id = $1`,
       [eventId],
     );
-    await dbQuery('UPDATE telegram_bots SET last_activity_at = now() WHERE id = $1', [bot.id]);
+    await dbQuery('UPDATE telegram_bots SET last_activity_at = now(), last_success_at = now() WHERE id = $1', [bot.id]);
   } catch (error) {
     const message = (error as Error).message.slice(0, 800);
     const row = await dbOne<{ attempts: number }>('SELECT attempts FROM telegram_webhook_events WHERE id = $1', [eventId]);

@@ -300,6 +300,121 @@ async function main() {
   check('Connection test reads the real bot identity', health.identity?.username === 'tenant_a_bot', health.identity);
   check('Connection test confirms the webhook URL', health.webhook.matches === true, health.webhook);
 
+  /* ------------------------- configuration settings ------------------------ */
+
+  section('Configuration settings and webhook secret validation');
+  let badSecretRejected = false;
+  try {
+    await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, { webhookSecret: 'bad secret!' });
+  } catch (error) {
+    badSecretRejected = /webhook secret/i.test((error as Error).message);
+  }
+  check('A webhook secret outside Telegram limits is rejected', badSecretRejected);
+
+  let httpWebhookRejected = false;
+  try {
+    await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, { webhookUrl: 'http://insecure.example.test/hook' });
+  } catch (error) {
+    httpWebhookRejected = /https/i.test((error as Error).message);
+  }
+  check('A non-HTTPS webhook URL is rejected', httpWebhookRejected);
+
+  const oldSecret = decryptSecret((await plainBot(connected.bot.id, orgId)).webhook_secret_enc);
+  const customSecret = 'my_generated_secret-AbC123';
+  const customUrl = 'https://hooks.example.test/api/public/telegram-center/bot';
+  const configured = await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, {
+    webhookSecret: customSecret,
+    webhookUrl: customUrl,
+  });
+  const storedConfig = await plainBot(connected.bot.id, orgId);
+  check(
+    'The supplied webhook secret is saved encrypted',
+    storedConfig.webhook_secret_enc.startsWith('v1.') && decryptSecret(storedConfig.webhook_secret_enc) === customSecret,
+  );
+  check(
+    'The configuration response never contains the token or the webhook secret',
+    !JSON.stringify(configured).includes(customSecret) && !JSON.stringify(configured).includes(TOKEN_A) && !JSON.stringify(configured).includes('A'.repeat(30)),
+    Object.keys(configured),
+  );
+  check(
+    'The webhook secret hint is masked',
+    String(configured.bot.webhookSecretHint).startsWith('••') && !String(configured.bot.webhookSecretHint).includes('generated'),
+    configured.bot.webhookSecretHint,
+  );
+  check(
+    'The webhook is re-registered with the supplied secret and URL',
+    configured.webhookRegistered === true && webhookSecret === customSecret && webhookUrl === customUrl,
+    { webhookRegistered: configured.webhookRegistered, webhookUrl, secretMatches: webhookSecret === customSecret },
+  );
+  check(
+    'The stored webhook URL and status are updated',
+    storedConfig.webhook_url === customUrl && storedConfig.webhook_status === 'registered' && storedConfig.webhook_url_override === customUrl,
+    { url: storedConfig.webhook_url, status: storedConfig.webhook_status },
+  );
+
+  let oldSecretRejected = false;
+  try {
+    await telegram.receiveWebhook(connected.bot.id, oldSecret, messageUpdate(2601, 7001, '/status'));
+  } catch (error) {
+    oldSecretRejected = /invalid telegram webhook secret/i.test((error as Error).message);
+  }
+  check('The previous webhook secret is rejected after the change', oldSecretRejected);
+
+  let malformedRejected = false;
+  try {
+    await telegram.receiveWebhook(connected.bot.id, customSecret, { message: { text: 'no update id' } } as any);
+  } catch (error) {
+    malformedRejected = /malformed telegram update/i.test((error as Error).message);
+  }
+  check('A malformed update is rejected safely', malformedRejected);
+
+  sent.length = 0;
+  await webhook(connected.bot.id, messageUpdate(2602, 7001, '/status'));
+  const afterSuccess = await plainBot(connected.bot.id, orgId);
+  const acceptedEvent = await dbOne<any>(
+    'SELECT status FROM telegram_webhook_events WHERE bot_id = $1 AND update_id = 2602',
+    [connected.bot.id],
+  );
+  check(
+    'The supplied webhook secret is accepted for a real update',
+    acceptedEvent?.status === 'processed' && sent.length > 0,
+    { event: acceptedEvent, sent: sent.map((entry) => entry.text.slice(0, 80)) },
+  );
+  check('A processed update records the last successful webhook time', Boolean(afterSuccess.last_success_at), afterSuccess.last_success_at);
+  const configAudit = await dbOne<any>(
+    `SELECT action, metadata FROM audit_logs WHERE resource_id = $1 AND action = 'telegram.config_updated' ORDER BY created_at DESC LIMIT 1`,
+    [connected.bot.id],
+  );
+  check(
+    'Configuration changes are written to the audit log without secrets',
+    configAudit?.action === 'telegram.config_updated' && !JSON.stringify(configAudit).includes(customSecret),
+    configAudit,
+  );
+
+  const disabled = await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, { enabled: false });
+  check(
+    'Disabling the bot keeps the webhook registration',
+    disabled.bot.status === 'paused' && disabled.webhookRegistered === null && webhookSecret === customSecret,
+    { status: disabled.bot.status, webhookRegistered: disabled.webhookRegistered },
+  );
+  await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, { enabled: true });
+
+  let crossConfigRejected = false;
+  try {
+    await telegram.updateBotConfiguration(orgIdB, ownerB!.id, connected.bot.id, { enabled: false });
+  } catch {
+    crossConfigRejected = true;
+  }
+  check('Another tenant cannot change this bot configuration', crossConfigRejected);
+
+  let mismatchedTokenRejected = false;
+  try {
+    await telegram.updateBotConfiguration(orgId, ownerA!.id, connected.bot.id, { botToken: TOKEN_B });
+  } catch (error) {
+    mismatchedTokenRejected = /different Telegram bot/i.test((error as Error).message);
+  }
+  check('Configuration refuses a token for a different bot identity', mismatchedTokenRejected);
+
   /* ------------------------------ account links ---------------------------- */
 
   section('Account linking');

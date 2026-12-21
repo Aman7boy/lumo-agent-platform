@@ -35,6 +35,7 @@ import {
   testPlatformBot,
   unlinkSelf,
   updateBot,
+  updateBotConfiguration,
   updatePolicy,
   upsertGroup,
 } from '../services/telegram-center.js';
@@ -97,6 +98,24 @@ telegramRouter.patch(
       })
       .parse(req.body);
     res.json(await updateBot(req.auth.orgId!, req.auth.user!.id, req.params.id, input));
+  }),
+);
+
+// Secure configuration: bot token, webhook secret, webhook URL and enabled state.
+// Both credentials are encrypted on the server and never returned to the client.
+telegramRouter.put(
+  '/bots/:id/config',
+  requirePermission('deployment.write'),
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({
+        botToken: z.string().min(20).max(200).optional(),
+        webhookSecret: z.string().min(1).max(256).optional(),
+        webhookUrl: z.string().max(500).nullable().optional(),
+        enabled: z.boolean().optional(),
+      })
+      .parse(req.body ?? {});
+    res.json(await updateBotConfiguration(req.auth.orgId!, req.auth.user!.id, req.params.id, input));
   }),
 );
 
@@ -396,8 +415,21 @@ adminTelegramRouter.get(
 adminTelegramRouter.post(
   '/platform-bot',
   asyncHandler(async (req, res) => {
-    const input = z.object({ botToken: z.string().min(20).max(200) }).parse(req.body);
-    res.status(201).json(await connectPlatformBot(req.auth.user!.id, input.botToken));
+    const input = z
+      .object({
+        botToken: z.string().min(20).max(200),
+        webhookSecret: z.string().min(1).max(256).optional(),
+        webhookUrl: z.string().max(500).nullable().optional(),
+      })
+      .parse(req.body);
+    res
+      .status(201)
+      .json(
+        await connectPlatformBot(req.auth.user!.id, input.botToken, {
+          webhookSecret: input.webhookSecret,
+          webhookUrl: input.webhookUrl,
+        }),
+      );
   }),
 );
 
