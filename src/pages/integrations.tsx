@@ -77,6 +77,7 @@ interface Connection {
   mode: string;
   name: string;
   status: string;
+  statusReason?: string | null;
   accountLabel: string | null;
   scopes: string[];
   lastVerifiedAt: string | null;
@@ -85,10 +86,12 @@ interface Connection {
   createdAt: string;
   ownerName: string | null;
   externalAccountId: string | null;
+  preferred?: boolean;
   agents: { id: string; name: string }[];
   toolCount: number;
   actions: number;
   connectionScope?: string;
+  toolkitSlug?: string | null;
   tokenExpiresAt?: string | null;
 }
 
@@ -108,7 +111,7 @@ interface IntegrationDetail extends Omit<Integration, 'operations'> {
   connectionInstructions: string;
 }
 
-type ConnectTarget = Pick<Integration, 'id' | 'provider' | 'toolkitSlug'> & { connectionScope?: string };
+type ConnectTarget = Pick<Integration, 'id' | 'provider' | 'toolkitSlug'> & { connectionScope?: string; credentialId?: string };
 
 interface Execution {
   id: string;
@@ -187,13 +190,13 @@ export default function IntegrationsCenterPage() {
   const [connectionFilter, setConnectionFilter] = useState<'all' | 'connected' | 'available'>('all');
   const [sort, setSort] = useState<'name-asc' | 'name-desc' | 'connected-first'>('name-asc');
   const [page, setPage] = useState(1);
-  const [connectScope, setConnectScope] = useState<'personal' | 'org_member' | 'org_workspace'>('org_workspace');
+  const [connectScope, setConnectScope] = useState<'personal' | 'org_member' | 'org_workspace'>('personal');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [connectTarget, setConnectTarget] = useState<IntegrationDetail | null>(null);
   const [manageTarget, setManageTarget] = useState<Connection | null>(null);
   const [pendingDisconnect, setPendingDisconnect] = useState<Connection | null>(null);
 
-  const overview = useQuery<{ integrations: Integration[]; connections: Connection[]; composio: { configured: boolean } }>({
+  const overview = useQuery<{ integrations: Integration[]; connections: Connection[]; composio: { configured: boolean; ok?: boolean; message?: string | null } }>({
     queryKey: ['integration-center'],
     queryFn: () => api('/integrations'),
   });
@@ -202,13 +205,21 @@ export default function IntegrationsCenterPage() {
 
   useEffect(() => {
     const connected = searchParams.get('connected');
+    const pending = searchParams.get('pending');
     const error = searchParams.get('error');
     if (connected) {
-      push({ tone: 'success', title: 'Integration connected', description: 'Verify it, choose its actions and assign it to agents.' });
+      push({ tone: 'success', title: 'Integration connected', description: 'Your account is now available to the agents allowed in this workspace.' });
       setTab('connections');
+      void queryClient.invalidateQueries({ queryKey: ['integration-center'] });
+      void queryClient.invalidateQueries({ queryKey: ['integration-connections'] });
     }
-    if (error) push({ tone: 'error', title: 'Connection failed', description: error });
-    if (connected || error) setSearchParams({}, { replace: true });
+    if (pending) {
+      push({ tone: 'info', title: 'Authorization still in progress', description: 'Lumo has not verified the account yet. Wait a moment, then open the connection and press “Test”.' });
+      setTab('connections');
+      void queryClient.invalidateQueries({ queryKey: ['integration-center'] });
+    }
+    if (error) push({ tone: 'error', title: 'Authorization was not completed', description: error });
+    if (connected || error || pending) setSearchParams({}, { replace: true });
   }, [searchParams, push, setSearchParams]);
 
   const invalidate = () => {
@@ -232,9 +243,17 @@ export default function IntegrationsCenterPage() {
 
   const startMutation = useMutation({
     mutationFn: async (integration: ConnectTarget) => {
-      const connectionScope = (integration as any).connectionScope ?? connectScope;
+      // A normal user always connects their own account. Shared workspace
+      // scope stays with owners and admins (the backend enforces the same rule).
+      const connectionScope = (integration as any).connectionScope ?? (can('integration.connect') ? connectScope : 'personal');
       if (integration.provider === 'composio' && integration.toolkitSlug) {
-        return api<{ redirectUrl: string }>(`/integrations/composio/${integration.toolkitSlug}/start`, { method: 'POST', body: { connectionScope } });
+        return api<{ redirectUrl: string }>(`/integrations/composio/${integration.toolkitSlug}/start`, {
+          method: 'POST',
+          body: {
+            connectionScope,
+            ...(integration.credentialId ? { credentialId: integration.credentialId } : {}),
+          },
+        });
       }
       return api<{ authorizationUrl: string }>(`/integrations/${integration.id}/oauth/start`, {
         method: 'POST',
@@ -266,6 +285,15 @@ export default function IntegrationsCenterPage() {
       invalidate();
       push({ tone: 'error', title: 'Connection test failed', description: (err as Error).message });
     },
+  });
+
+  const preferredMutation = useMutation({
+    mutationFn: (id: string) => api(`/integrations/connections/${id}/preferred`, { method: 'PUT', body: {} }),
+    onSuccess: () => {
+      invalidate();
+      push({ tone: 'success', title: 'Preferred account saved', description: 'Agents use this account when the workspace has several accounts for the integration.' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not set preferred account', description: (err as Error).message }),
   });
 
   const disconnectMutation = useMutation({
@@ -345,10 +373,29 @@ export default function IntegrationsCenterPage() {
         <StatCard label="Assigned to agents" value={connections.reduce((sum, connection) => sum + connection.agents.length, 0)} hint="Agent–integration assignments" />
         <StatCard
           label="Composio"
-          value={overview.data?.composio.configured ? 'Enabled' : 'Not configured'}
-          hint={overview.data?.composio.configured ? 'Toolkits available' : 'Ask the platform owner to add the Composio key'}
+          value={overview.data?.composio.configured ? (overview.data.composio.ok === false ? 'Unreachable' : 'Enabled') : 'Not configured'}
+          hint={
+            overview.data?.composio.configured
+              ? overview.data.composio.ok === false
+                ? 'The server could not load toolkits from Composio'
+                : 'Toolkits available'
+              : 'Ask the platform owner to add the Composio key'
+          }
         />
       </div>
+
+      {overview.data?.composio.configured && overview.data.composio.ok === false ? (
+        <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2.5 text-[12px] text-fg">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+          <div>
+            <p className="font-medium">Composio toolkits could not be loaded</p>
+            <p className="mt-0.5 leading-relaxed text-muted">
+              The Composio API key is saved, but the server could not reach Composio. Native integrations below still work.
+              {overview.data.composio.message ? ` Reason: ${overview.data.composio.message}` : ''}
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       <Tabs
         value={tab}
@@ -383,11 +430,15 @@ export default function IntegrationsCenterPage() {
               <option value="name-desc">Name Z\u2013A</option>
               <option value="connected-first">Connected first</option>
             </Select>
-            <Select value={connectScope} onChange={(event) => setConnectScope(event.target.value as typeof connectScope)} className="w-48" aria-label="Connection scope">
-              <option value="org_workspace">Organization workspace</option>
-              <option value="org_member">My organization member account</option>
-              <option value="personal">Personal account</option>
-            </Select>
+            {can('integration.connect') ? (
+              <Select value={connectScope} onChange={(event) => setConnectScope(event.target.value as typeof connectScope)} className="w-56" aria-label="Connection scope">
+                <option value="personal">My personal account</option>
+                <option value="org_member">My member account in this workspace</option>
+                <option value="org_workspace">Shared workspace account</option>
+              </Select>
+            ) : (
+              <Badge tone="neutral">New connections use your own account</Badge>
+            )}
             <Button variant="outline" size="sm" onClick={() => void overview.refetch()} disabled={overview.isFetching} icon={<RefreshCw className={overview.isFetching ? 'animate-spin' : ''} />}>
               Refresh catalog
             </Button>
@@ -475,7 +526,7 @@ export default function IntegrationsCenterPage() {
                             Docs <ExternalLink className="h-3 w-3" />
                           </a>
                         ) : null}
-                        {can('integration.connect') ? (
+                        {can('integration.connect') || can('integration.self_connect') ? (
                           <Button
                             size="sm"
                             variant="outline"
@@ -542,7 +593,10 @@ export default function IntegrationsCenterPage() {
                         </p>
                       </Td>
                       <Td className="max-w-[220px]">
-                        <p className="truncate text-[12px] text-fg">{connection.accountLabel ?? connection.name}</p>
+                        <p className="flex items-center gap-1.5 text-[12px] text-fg">
+                          <span className="truncate">{connection.accountLabel ?? connection.name}</span>
+                          {connection.preferred ? <Badge tone="success" className="shrink-0 text-[10px]">Preferred</Badge> : null}
+                        </p>
                         <p className="text-[11px] text-muted">added {timeAgo(connection.createdAt)}</p>
                       </Td>
                       <Td>
@@ -566,25 +620,35 @@ export default function IntegrationsCenterPage() {
                       <Td className="whitespace-nowrap text-[11.5px] text-muted">{connection.lastVerifiedAt ? timeAgo(connection.lastVerifiedAt) : 'never'}</Td>
                       <Td>
                         <div className="flex items-center justify-end gap-1">
-                          {can('integration.write') ? (
-                            <>
-                              <Button size="sm" variant="ghost" icon={<Zap className="h-3.5 w-3.5" />} loading={testMutation.isPending} onClick={() => testMutation.mutate(connection.id)}>
-                                Test
-                              </Button>
-                              <Button size="sm" variant="outline" onClick={() => setManageTarget(connection)}>
-                                Manage
-                              </Button>
-                              {can('integration.disconnect') ? (
-                                <Button size="sm" variant="ghost" icon={<Unplug className="h-3.5 w-3.5" />} onClick={() => setPendingDisconnect(connection)}>
-                                  Disconnect
-                                </Button>
-                              ) : null}
-                            </>
-                          ) : (
-                            <Button size="sm" variant="ghost" onClick={() => setManageTarget(connection)}>
-                              View
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<Zap className="h-3.5 w-3.5" />}
+                            loading={testMutation.isPending}
+                            onClick={() => testMutation.mutate(connection.id)}
+                          >
+                            Test
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => setManageTarget(connection)}>
+                            {can('integration.write') ? 'Manage' : 'View'}
+                          </Button>
+                          {connection.status === 'connected' && !connection.preferred && can('integration.write') ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              loading={preferredMutation.isPending && preferredMutation.variables === connection.id}
+                              onClick={() => preferredMutation.mutate(connection.id)}
+                            >
+                              Set preferred
                             </Button>
-                          )}
+                          ) : null}
+                          {can('integration.disconnect') ||
+                          ((connection.connectionScope === 'personal' || connection.connectionScope === 'org_member') &&
+                            can('integration.self_connect')) ? (
+                            <Button size="sm" variant="ghost" icon={<Unplug className="h-3.5 w-3.5" />} onClick={() => setPendingDisconnect(connection)}>
+                              Disconnect
+                            </Button>
+                          ) : null}
                         </div>
                       </Td>
                     </tr>
@@ -607,7 +671,7 @@ export default function IntegrationsCenterPage() {
         description={detail.data ? `${categoryOf(detail.data)} · ${detail.data.provider === 'composio' ? 'Composio toolkit' : detail.data.authScheme === 'oauth2' ? 'OAuth 2.0' : 'API credentials'}` : undefined}
         size="lg"
         footer={
-          detail.data && can('integration.connect') ? (
+          detail.data && (can('integration.connect') || can('integration.self_connect')) ? (
             <>
               <Button variant="ghost" onClick={() => setDetailId(null)}>
                 Close
@@ -697,6 +761,16 @@ export default function IntegrationsCenterPage() {
         connection={manageTarget}
         onClose={() => setManageTarget(null)}
         onDisconnect={() => manageTarget && setPendingDisconnect(manageTarget)}
+        onReconnect={(connection, reconnect) => {
+          setManageTarget(null);
+          startMutation.mutate({
+            id: connection.integrationId,
+            provider: connection.provider as any,
+            toolkitSlug: connection.toolkitSlug ?? null,
+            connectionScope: connection.connectionScope ?? 'personal',
+            ...(reconnect ? { credentialId: connection.id } : {}),
+          } as ConnectTarget);
+        }}
       />
 
       <ConfirmDialog
@@ -794,7 +868,17 @@ interface CustomAction {
   isEnabled: boolean;
 }
 
-function ManageModal({ connection, onClose, onDisconnect }: { connection: Connection | null; onClose: () => void; onDisconnect: () => void }) {
+function ManageModal({
+  connection,
+  onClose,
+  onDisconnect,
+  onReconnect,
+}: {
+  connection: Connection | null;
+  onClose: () => void;
+  onDisconnect: () => void;
+  onReconnect: (connection: Connection, reconnect: boolean) => void;
+}) {
   const { push } = useToast();
   const { can } = useAuth();
   const queryClient = useQueryClient();
@@ -907,6 +991,40 @@ function ManageModal({ connection, onClose, onDisconnect }: { connection: Connec
           <p className="text-muted">
             Last verified <span className="text-fg">{connection.lastVerifiedAt ? formatDateTime(connection.lastVerifiedAt) : 'never'}</span>
           </p>
+        </div>
+
+        {connection.statusReason || connection.lastError ? (
+          <p className="rounded-md bg-danger/5 px-2 py-1.5 text-[11px] text-danger">
+            {connection.statusReason ?? connection.lastError}
+          </p>
+        ) : null}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone="neutral">
+            {connection.connectionScope === 'personal'
+              ? 'Personal account'
+              : connection.connectionScope === 'org_member'
+                ? 'My workspace member account'
+                : 'Shared workspace account'}
+          </Badge>
+          {connection.status !== 'connected' ? (
+            <Button
+              size="sm"
+              variant="outline"
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+              onClick={() => onReconnect(connection, true)}
+            >
+              Reconnect this account
+            </Button>
+          ) : null}
+          <Button
+            size="sm"
+            variant="outline"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            onClick={() => onReconnect(connection, false)}
+          >
+            Add another account
+          </Button>
         </div>
 
         {isComposio ? (

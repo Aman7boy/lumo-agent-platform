@@ -64,7 +64,11 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
   // against that cookie is what made every mutation fail with 403 after a
   // few minutes while the session stayed valid.
   const isAuthRoute = AUTH_EXEMPT_PATHS.has(req.path);
-  if (auth.user && !SAFE_METHODS.has(req.method) && !isAuthRoute) {
+  // Public surfaces (agent links, widgets, webhooks, Telegram webhooks) are
+  // called by visitors and external providers. A signed-in browser session
+  // must not require a CSRF header or block them with workspace checks.
+  const isPublicApi = req.path === '/api/public' || req.path.startsWith('/api/public/');
+  if (auth.user && !isPublicApi && !SAFE_METHODS.has(req.method) && !isAuthRoute) {
     const headerToken = req.headers['x-csrf-token'];
     const expected = sessionToken ? csrfTokenForSession(sessionToken) : null;
     if (
@@ -77,7 +81,7 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
     }
   }
 
-  if (auth.user) {
+  if (auth.user && !isPublicApi) {
     const requestedOrg = orgIdFromRequest(req);
     if (requestedOrg) {
       const membership = await resolveMembership(auth.user.id, requestedOrg);
@@ -124,7 +128,7 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
     }
   }
 
-  if (auth.user && !auth.user.emailVerified && !req.path.startsWith('/api/auth/')) {
+  if (auth.user && !isPublicApi && !auth.user.emailVerified && !req.path.startsWith('/api/auth/')) {
     // Policy-driven: only enforced when the operator turns it on, so existing
     // customers are never locked out by an upgrade.
     const policy = await getSecurityPolicy();
@@ -141,7 +145,7 @@ export const attachAuth: RequestHandler = asyncHandler(async (req, res, next) =>
   // Platform staff keep the console reachable for a suspended workspace; the
   // tenant's own product surface stays blocked for everyone.
   const staffConsole = Boolean(auth.user?.isPlatformAdmin) && req.path.startsWith('/api/admin');
-  if (auth.orgId && auth.orgStatus === 'suspended' && !staffConsole) {
+  if (auth.orgId && auth.orgStatus === 'suspended' && !staffConsole && !isPublicApi) {
     throw ApiError.forbidden('This workspace is suspended. Contact platform support.', 'workspace_suspended');
   }
 

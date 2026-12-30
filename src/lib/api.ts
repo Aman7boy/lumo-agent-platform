@@ -156,10 +156,14 @@ export async function api<T = any>(path: string, options: RequestOptions = {}): 
       ? JSON.stringify(options.body)
       : undefined;
 
+  // Public surfaces (agent links, widgets) must work for any visitor, even
+  // when the browser also holds a workspace session. Never send workspace or
+  // CSRF headers to them.
+  const isPublicPath = path.startsWith('/public');
   const send = (orgId: string | null): Promise<Response> => {
     const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (orgId) headers['x-org-id'] = orgId;
-    if (!SAFE_METHODS.has(method)) headers['x-csrf-token'] = csrfToken();
+    if (orgId && !isPublicPath) headers['x-org-id'] = orgId;
+    if (!SAFE_METHODS.has(method) && !isPublicPath) headers['x-csrf-token'] = csrfToken();
     if (options.body !== undefined && !options.formData) headers['content-type'] = 'application/json';
     return fetch(`/api${path}`, {
       method,
@@ -170,7 +174,7 @@ export async function api<T = any>(path: string, options: RequestOptions = {}): 
     });
   };
 
-  const response = await sendWithRecovery<Response>(send, !SAFE_METHODS.has(method));
+  const response = await sendWithRecovery<Response>(send, !SAFE_METHODS.has(method) && !isPublicPath);
 
   const text = await response.text();
   const parse = () => {

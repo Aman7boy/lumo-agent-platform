@@ -64,7 +64,17 @@ const MOCK_WRITE_TOOL = {
 };
 
 let lastLinkUserId: string | undefined;
+let lastLinkCallbackUrl: string | undefined;
+let mockHideFromUserList = false;
+let mockGmailLinkCount = 0;
+const mockAccountSettings = new Map<
+  string,
+  { userId: string; authConfigId: string; toolkit: string; status?: string; statusReason?: string | null }
+>();
 const mockLog: { method: string; path: string; key?: string }[] = [];
+const mockAuthConfigs: any[] = [
+  { id: 'ac_mock_gmail', auth_scheme: 'OAUTH2', is_composio_managed: true, status: 'ENABLED', toolkit: { slug: 'gmail' } },
+];
 
 const mockComposio = http.createServer((req, res) => {
   const chunks: Buffer[] = [];
@@ -96,44 +106,124 @@ const mockComposio = http.createServer((req, res) => {
             auth_schemes: [{ scheme: 'OAUTH2' }],
             meta: { name: 'Gmail', description: 'Email service', logo: 'https://example.test/gmail.png', categories: [{ name: 'Communication' }], tools_count: 2 },
           },
+          {
+            slug: 'airtable',
+            name: 'Airtable',
+            auth_schemes: [{ scheme: 'OAUTH2' }],
+            meta: { name: 'Airtable', description: 'Database service', logo: 'https://example.test/airtable.png', categories: [{ name: 'Productivity' }], tools_count: 2 },
+          },
+          {
+            slug: 'amelia',
+            auth_schemes: [{ scheme: 'S2S_OAUTH2' }],
+            meta: { name: 'Amelia', description: 'Booking service', logo: 'https://example.test/amelia.png', categories: [{ name: 'Business' }], tools_count: 2 },
+          },
         ],
         next_cursor: null,
       });
+      return;
+    }
+    if (url.pathname.includes('/toolkits/') && req.method === 'GET') {
+      const slug = url.pathname.split('/toolkits/')[1] ?? '';
+      const details: Record<string, any> = {
+        gmail: {
+          slug: 'gmail',
+          meta: { name: 'Gmail' },
+          composio_managed_auth_schemes: ['OAUTH2'],
+          auth_config_details: [{ mode: 'OAUTH2', fields: { auth_config_creation: { required: [{ name: 'client_id' }, { name: 'client_secret' }] }, connected_account_initiation: { required: [] } } }],
+        },
+        airtable: {
+          slug: 'airtable',
+          meta: { name: 'Airtable' },
+          composio_managed_auth_schemes: ['OAUTH2'],
+          auth_config_details: [{ mode: 'OAUTH2', fields: { auth_config_creation: { required: [{ name: 'client_id' }, { name: 'client_secret' }] }, connected_account_initiation: { required: [] } } }],
+        },
+        amelia: {
+          slug: 'amelia',
+          meta: { name: 'Amelia' },
+          composio_managed_auth_schemes: [],
+          auth_config_details: [{ mode: 'S2S_OAUTH2', fields: { auth_config_creation: { required: [] }, connected_account_initiation: { required: [{ name: 'full' }, { name: 'client_id' }, { name: 'client_secret' }] } } }],
+        },
+      };
+      if (!details[slug]) {
+        json(404, { error: { message: 'Toolkit not found' } });
+        return;
+      }
+      json(200, details[slug]);
       return;
     }
     if (url.pathname.endsWith('/tools')) {
       json(200, { items: [MOCK_TOOL, MOCK_WRITE_TOOL], next_cursor: null });
       return;
     }
-    if (url.pathname.endsWith('/auth_configs')) {
-      json(200, { items: [{ id: 'ac_mock_gmail', auth_scheme: 'OAUTH2', is_composio_managed: true, status: 'ENABLED' }] });
+    if (url.pathname.endsWith('/auth_configs') && req.method === 'GET') {
+      const slug = url.searchParams.get('toolkit_slug');
+      const items = slug ? mockAuthConfigs.filter((item) => item.toolkit?.slug === slug) : mockAuthConfigs;
+      json(200, { items, next_cursor: null });
+      return;
+    }
+    if (url.pathname.endsWith('/auth_configs') && req.method === 'POST') {
+      const slug = String(body?.toolkit?.slug ?? '');
+      const created = {
+        id: `ac_mock_${slug}_${body?.auth_config?.authScheme ?? 'managed'}`,
+        auth_scheme: body?.auth_config?.authScheme ?? 'OAUTH2',
+        is_composio_managed: body?.auth_config?.type === 'use_composio_managed_auth',
+        status: 'ENABLED',
+        toolkit: { slug },
+      };
+      mockAuthConfigs.push(created);
+      json(201, { auth_config: created });
       return;
     }
     if (url.pathname.endsWith('/connected_accounts/link')) {
       lastLinkUserId = body?.user_id ?? undefined;
+      lastLinkCallbackUrl = body?.callback_url ?? undefined;
+      const authCfg = mockAuthConfigs.find((item) => item.id === body?.auth_config_id);
+      const toolkitSlug = String(authCfg?.toolkit?.slug ?? 'gmail');
+      let connectedAccountId = `ca_mock_${toolkitSlug}_1`;
+      if (toolkitSlug === 'gmail') {
+        mockGmailLinkCount += 1;
+        connectedAccountId = mockGmailLinkCount === 1 ? LINKED_ACCOUNT_ID : `ca_mock_gmail_${mockGmailLinkCount}`;
+      }
+      mockAccountSettings.set(connectedAccountId, {
+        userId: String(body?.user_id ?? ''),
+        authConfigId: String(body?.auth_config_id ?? ''),
+        toolkit: toolkitSlug,
+      });
       json(200, {
         redirect_url: 'https://connect.composio.test/mock',
-        connected_account_id: LINKED_ACCOUNT_ID,
+        connected_account_id: connectedAccountId,
         expires_at: null,
       });
       return;
     }
+    if (url.pathname.endsWith('/connected_accounts') && req.method === 'GET') {
+      const userFilter = url.searchParams.get('user_ids');
+      const items = [...mockAccountSettings.entries()]
+        .filter(([, setting]) => !mockHideFromUserList && (!userFilter || setting.userId === userFilter))
+        .map(([id, setting]) => ({
+          id,
+          status: setting.status ?? 'ACTIVE',
+          status_reason: setting.statusReason ?? null,
+          toolkit: { slug: setting.toolkit },
+          auth_config_id: setting.authConfigId || undefined,
+          // Deprecated field; the wrong value proves ownership does not rely on it.
+          user_id: 'legacy-deprecated-id',
+          alias: 'Primary Gmail',
+          account_identity: { email: 'customer@example.com' },
+        }));
+      json(200, { items, next_cursor: null });
+      return;
+    }
     if (url.pathname.includes('/connected_accounts/') && req.method === 'GET') {
-      let userId: string | undefined = lastLinkUserId;
-      if (url.searchParams.get('user_ids')) userId = url.searchParams.get('user_ids') ?? undefined;
-      if (url.searchParams.get('user_id')) userId = url.searchParams.get('user_id') ?? undefined;
-      try {
-        const parsed = body && typeof body === 'object' ? body : {};
-        if (parsed.user_id) userId = parsed.user_id;
-        if (parsed.userId) userId = parsed.userId;
-      } catch {
-        /* ignore */
-      }
+      const requestedId = decodeURIComponent(url.pathname.split('/connected_accounts/')[1] ?? LINKED_ACCOUNT_ID);
+      const setting = mockAccountSettings.get(requestedId) ?? { userId: lastLinkUserId ?? '', authConfigId: '', toolkit: 'gmail' };
       json(200, {
-        id: LINKED_ACCOUNT_ID,
-        status: 'ACTIVE',
-        toolkit: { slug: 'gmail' },
-        user_id: userId,
+        id: requestedId,
+        status: setting.status ?? 'ACTIVE',
+        status_reason: setting.statusReason ?? null,
+        toolkit: { slug: setting.toolkit || 'gmail' },
+        auth_config_id: setting.authConfigId || undefined,
+        user_id: 'legacy-deprecated-id',
         alias: 'Primary Gmail',
         account_identity: { email: 'customer@example.com' },
       });
@@ -365,11 +455,37 @@ async function main() {
     const gmail = (catalog.data?.integrations ?? []).find((row: any) => row.toolkitSlug === 'gmail');
     check('real Gmail toolkit appears from the catalog', Boolean(gmail), catalog.data?.integrations?.slice(0, 3));
 
+    const airtable = (catalog.data?.integrations ?? []).find((row: any) => row.id === 'composio_airtable');
+    check('OAuth2 app without an auth config is still shown in the catalog', Boolean(airtable) && airtable.availability === 'available' && airtable.configured === true, airtable);
+    const amelia = (catalog.data?.integrations ?? []).find((row: any) => row.id === 'composio_amelia' || row.toolkitSlug === 'amelia');
+    check('server-to-server OAuth app stays in the catalog', Boolean(amelia), amelia);
+
+    const airtableStart = await api('POST', '/api/integrations/composio/airtable/start', { connectionScope: 'org_workspace' }, { session: alice });
+    check('missing OAuth2 login is created automatically on connect', airtableStart.status === 200 && Boolean(airtableStart.data.redirectUrl), airtableStart.data);
+    check('managed auth config was posted to Composio', mockLog.some((entry) => entry.method === 'POST' && entry.path.endsWith('/auth_configs')) && mockAuthConfigs.some((item) => item.toolkit?.slug === 'airtable' && item.is_composio_managed === true));
+
+    const ameliaStart = await api('POST', '/api/integrations/composio/amelia/start', { connectionScope: 'org_workspace' }, { session: alice });
+    const ameliaMessage = String(ameliaStart.data?.error?.message ?? ameliaStart.data?.message ?? '');
+    check('server-to-server OAuth app opens the hosted sign-in form instead of failing', ameliaStart.status === 200 && Boolean(ameliaStart.data.redirectUrl), ameliaStart.data ?? ameliaMessage);
+    check('custom S2S_OAUTH2 auth config was created for the app', mockAuthConfigs.some((item) => item.toolkit?.slug === 'amelia' && item.auth_scheme === 'S2S_OAUTH2' && item.is_composio_managed === false));
+
+    const catalogAfterSetup = await api('GET', '/api/integrations', undefined, { session: alice });
+    const airtableAfter = (catalogAfterSetup.data?.integrations ?? []).find((row: any) => row.id === 'composio_airtable');
+    const ameliaAfter = (catalogAfterSetup.data?.integrations ?? []).find((row: any) => row.id === 'composio_amelia');
+    check('saved Composio rows do not shadow live toolkits as unavailable', Boolean(airtableAfter) && airtableAfter.availability === 'available' && airtableAfter.supported === true && Boolean(ameliaAfter) && ameliaAfter.availability === 'available' && ameliaAfter.supported === true, { airtableAfter, ameliaAfter });
+
     const startedLink = await api('POST', '/api/integrations/composio/gmail/start', { connectionScope: 'org_workspace' }, { session: alice });
     check('connect link returns a Composio redirect URL', startedLink.status === 200 && Boolean(startedLink.data.redirectUrl), startedLink.data);
     check('link was created with the platform key server-side', mockLog.some((entry) => entry.path.endsWith('/connected_accounts/link') && entry.key === MOCK_API_KEY));
+    const callbackState = lastLinkCallbackUrl ? new URL(lastLinkCallbackUrl).searchParams.get('state') ?? '' : '';
+    check('connect callback URL carries a one-time state', Boolean(callbackState) && Boolean(lastLinkCallbackUrl?.includes('/api/integrations/composio/callback?state=')), lastLinkCallbackUrl);
+    check('connect response does not expose the callback state', !JSON.stringify(startedLink.data).includes(callbackState || 'never-present'), startedLink.data);
 
-    const callback = await fetch(`${BASE}/api/integrations/composio/callback?connected_account_id=${LINKED_ACCOUNT_ID}`, { redirect: 'manual' });
+    const noState = await fetch(`${BASE}/api/integrations/composio/callback?connected_account_id=${LINKED_ACCOUNT_ID}&status=success`, { redirect: 'manual' });
+    const noStateUrl = noState.headers.get('location') ?? '';
+    check('callback without state is rejected', noStateUrl.includes('error=') && !noStateUrl.includes('connected=composio'), noStateUrl);
+
+    const callback = await fetch(`${BASE}/api/integrations/composio/callback?connected_account_id=${LINKED_ACCOUNT_ID}&status=success&state=${encodeURIComponent(callbackState)}`, { redirect: 'manual' });
     check('callback verifies the connection', callback.status >= 300 && callback.status < 400, callback.status);
     const callbackUrl = callback.headers.get('location') ?? '';
     check('callback redirect reports a connected, not pending, result', callbackUrl.includes('connected=composio'), callbackUrl);
@@ -377,6 +493,10 @@ async function main() {
       console.log(`  … callback landed on: ${callbackUrl}`);
       console.log(`  … mock last link user id: ${lastLinkUserId ?? '(none)'}`);
     }
+
+    const replay = await fetch(`${BASE}/api/integrations/composio/callback?connected_account_id=${LINKED_ACCOUNT_ID}&status=success&state=${encodeURIComponent(callbackState)}`, { redirect: 'manual' });
+    const replayUrl = replay.headers.get('location') ?? '';
+    check('one-time state cannot be replayed', replayUrl.includes('error=') && !replayUrl.includes('connected=composio'), replayUrl);
 
     const connections = await api('GET', '/api/integrations/connections', undefined, { session: alice });
     const row = (connections.data?.connections ?? []).find((c: any) => c.externalAccountId === LINKED_ACCOUNT_ID);
@@ -388,6 +508,59 @@ async function main() {
 
     const bobActions = await api('GET', `/api/integrations/connections/${gmailCredentialId}/actions`, undefined, { session: bob });
     check('second tenant cannot read actions of another tenant connection', bobActions.status === 404 || bobActions.status === 403, bobActions.status);
+  }
+
+  section('Composio callback states and ownership');
+  {
+    const startAirtable = async () => {
+      const started = await api('POST', '/api/integrations/composio/airtable/start', { connectionScope: 'org_workspace' }, { session: alice });
+      const state = lastLinkCallbackUrl ? new URL(lastLinkCallbackUrl).searchParams.get('state') ?? '' : '';
+      return { started, state };
+    };
+    const airtableConnection = async () => {
+      const list = await api('GET', '/api/integrations/connections', undefined, { session: alice });
+      return (list.data?.connections ?? []).find((c: any) => c.integrationId === 'composio_airtable');
+    };
+    const callCallback = (params: Record<string, string>) =>
+      fetch(`${BASE}/api/integrations/composio/callback?${new URLSearchParams(params).toString()}`, { redirect: 'manual' });
+
+    let air = await startAirtable();
+    const failedCallback = await callCallback({ connected_account_id: 'ca_mock_airtable_1', status: 'failed', state: air.state });
+    const failedUrl = failedCallback.headers.get('location') ?? '';
+    check('failed callback redirects with an error, not connected', failedUrl.includes('error=') && !failedUrl.includes('connected=composio'), failedUrl);
+    const failedRow = await airtableConnection();
+    check('failed callback stores the failed connection state', failedRow?.status === 'failed' && Boolean(failedRow?.statusReason), failedRow);
+
+    air = await startAirtable();
+    mockAccountSettings.set('ca_mock_airtable_1', {
+      ...(mockAccountSettings.get('ca_mock_airtable_1')!),
+      status: 'EXPIRED',
+      statusReason: 'The access token expired',
+    });
+    const expiredCallback = await callCallback({ connected_account_id: 'ca_mock_airtable_1', status: 'success', state: air.state });
+    const expiredUrl = expiredCallback.headers.get('location') ?? '';
+    const expiredRow = await airtableConnection();
+    check('expired Composio account maps to the expired state', expiredRow?.status === 'expired' && expiredRow?.statusReason === 'The access token expired', expiredRow);
+    check('expired callback is not reported as connected', expiredUrl.includes('failed=composio') && !expiredUrl.includes('connected=composio'), expiredUrl);
+
+    air = await startAirtable();
+    mockAccountSettings.set('ca_mock_airtable_1', {
+      ...(mockAccountSettings.get('ca_mock_airtable_1')!),
+      status: 'REVOKED',
+      statusReason: 'Revoked by the provider',
+    });
+    await callCallback({ connected_account_id: 'ca_mock_airtable_1', status: 'success', state: air.state });
+    const revokedRow = await airtableConnection();
+    check('revoked Composio account maps to the revoked state', revokedRow?.status === 'revoked' && revokedRow?.statusReason === 'Revoked by the provider', revokedRow);
+
+    air = await startAirtable();
+    mockHideFromUserList = true;
+    const foreignCallback = await callCallback({ connected_account_id: 'ca_mock_airtable_1', status: 'success', state: air.state });
+    mockHideFromUserList = false;
+    const foreignUrl = foreignCallback.headers.get('location') ?? '';
+    check('callback rejects an account not owned by this workspace user', foreignUrl.includes('error=') && !foreignUrl.includes('connected=composio'), foreignUrl);
+    const pendingRow = await airtableConnection();
+    check('rejected ownership keeps the connection pending', pendingRow?.status === 'pending', pendingRow);
   }
 
   section('Agent tool assignment and permissions');

@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import http from 'node:http';
 import { config } from './config.js';
 import { createApp } from './app.js';
@@ -34,6 +35,10 @@ function recordFatal(kind: string, error: unknown) {
   }
 }
 
+// Prefer IPv4 for outbound provider calls: some shared hosts resolve IPv6
+// addresses they cannot route, which surfaces as a bare "fetch failed".
+dns.setDefaultResultOrder('ipv4first');
+
 process.on('unhandledRejection', (reason) => recordFatal('unhandled promise rejection', reason));
 process.on('uncaughtException', (error) => recordFatal('uncaught exception', error));
 
@@ -49,6 +54,12 @@ async function main() {
   await runMigrations();
   const { primeGoogleRuntime } = await import('./services/google-workspace-config.js');
   await primeGoogleRuntime();
+  // Load saved Composio settings at boot so database values (base URL, key)
+  // are used before the first request instead of the environment fallback.
+  const { getComposioSettings } = await import('./lib/composio-settings-store.js');
+  await getComposioSettings(true).catch((error) =>
+    logger.warn('composio settings load skipped', { error: (error as Error).message }),
+  );
   if (config.platformOwnerEmail) {
     // Explicit, operator-controlled bootstrap. Never runs for ordinary signups.
     await bootstrapPlatformOwner(config.platformOwnerEmail).catch((error) =>

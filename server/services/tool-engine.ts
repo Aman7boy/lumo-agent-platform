@@ -426,7 +426,7 @@ export async function executeTool(
     } else if (tool.kind === 'http') {
       result = await runHttpTool(tool, validation.value);
     } else if (tool.kind === 'integration') {
-      result = await executeIntegrationOperation(ctx.orgId, tool.config as any, validation.value, ctx.agentId);
+      result = await executeIntegrationOperation(ctx.orgId, tool.config as any, validation.value, ctx.agentId, ctx.userId);
     } else {
       throw ApiError.badRequest('Unsupported tool kind');
     }

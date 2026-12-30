@@ -15,7 +15,7 @@
  */
 import { config } from '../config.js';
 import { dbOne, dbQuery, withPlatform, withTenant, withTransaction } from '../db/index.js';
-import { decryptSecret, encryptSecret, maskSecret, randomToken, sha256, timingSafeEqualString } from '../lib/crypto.js';
+import { decryptSecret, encryptJson, encryptSecret, maskSecret, randomToken, sha256, timingSafeEqualString } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
 import { requestJson } from '../lib/http.js';
 import { recordAudit } from '../lib/audit.js';
@@ -373,6 +373,18 @@ export async function connectBot(
       `INSERT INTO telegram_access_policies (org_id, bot_id, public_access_enabled, public_rate_limit, allow_groups)
        VALUES ($1,$2,false,20,false)`,
       [orgId, botId],
+    );
+    // Keep the Integration Center row in step with the live bot so Telegram is
+    // shown as connected, not unconfigured, after a bot is linked here.
+    await q.query(
+      `INSERT INTO integration_credentials
+         (org_id, integration_id, name, credentials_enc, status, metadata, created_by, mode, provider, authorized_by, account_label, last_verified_at)
+       VALUES ($1,'telegram','default',$2,'connected',$3,$4,'credentials','native',$4,$5,now())
+       ON CONFLICT (org_id, integration_id, name) DO UPDATE
+         SET credentials_enc = EXCLUDED.credentials_enc, status = 'connected', metadata = EXCLUDED.metadata,
+             mode = 'credentials', provider = 'native', account_label = EXCLUDED.account_label,
+             last_verified_at = now(), last_error = NULL, revoked_at = NULL, updated_at = now()`,
+      [orgId, encryptJson({ bot_token: token }), JSON.stringify({ connectionScope: 'org_workspace' }), userId, `@${username}`],
     );
     await recordAudit(q, {
       orgId,
@@ -759,6 +771,13 @@ export async function disconnectBot(orgId: string, userId: string, botId: string
     await q.query('UPDATE telegram_account_link_tokens SET consumed_at = now() WHERE bot_id = $1 AND consumed_at IS NULL', [
       bot.id,
     ]);
+    await q.query(
+      `UPDATE integration_credentials ic SET status = CASE WHEN EXISTS (
+         SELECT 1 FROM telegram_bots b WHERE b.org_id = ic.org_id AND b.status <> 'disconnected'
+       ) THEN 'connected' ELSE 'unconfigured' END, updated_at = now()
+       WHERE ic.org_id = $1 AND ic.integration_id = 'telegram' AND ic.revoked_at IS NULL`,
+      [orgId],
+    );
     await recordAudit(q, {
       orgId,
       actorUserId: userId,

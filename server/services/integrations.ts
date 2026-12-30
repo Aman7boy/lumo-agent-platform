@@ -464,7 +464,7 @@ export async function saveCredentials(
 export async function loadCredential(orgId: string, credentialId: string) {
   return withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
-      `SELECT id, integration_id, name, credentials_enc, status, metadata, mode, provider, token_expires_at
+      `SELECT id, integration_id, name, credentials_enc, status, metadata, mode, provider, token_expires_at, created_by
        FROM integration_credentials WHERE id = $1 AND org_id = $2`,
       [credentialId, orgId],
     );
@@ -580,12 +580,14 @@ export async function executeIntegrationOperation(
   toolConfig: { credentialId?: string; integrationId?: string; operations?: string[]; provider?: string; toolSlug?: string; actionId?: string; version?: string },
   args: Record<string, any>,
   agentId?: string | null,
+  userId?: string | null,
 ): Promise<unknown> {
   try {
     const { executeViaGateway } = await import('./integration-gateway.js');
     const result = await executeViaGateway({
       workspaceId: orgId,
       agentId: agentId ?? null,
+      userId: userId ?? null,
       credentialId: toolConfig.credentialId,
       integrationId: toolConfig.integrationId,
       toolSlug: toolConfig.toolSlug,

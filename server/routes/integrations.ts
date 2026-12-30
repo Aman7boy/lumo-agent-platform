@@ -1,13 +1,15 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler, ApiError } from '../lib/errors.js';
+import { logger } from '../lib/logger.js';
 import { requireAuth, requireOrg, requirePermission } from '../middleware/auth.js';
 import { config } from '../config.js';
 import {
   availableComposioActions,
+  composioCatalogHealth,
   beginComposioConnect,
   beginOAuth,
-  completeComposioConnection,
+  completeComposioCallback,
   completeOAuth,
   diagnostics,
   getProviderDiagnostics,
@@ -15,6 +17,7 @@ import {
   deleteAction,
   getCatalog,
   getCatalogDetail,
+  getConnectionAccess,
   listActions,
   listConnections,
   listIntegrationExecutions,
@@ -26,7 +29,16 @@ import {
   testConnection,
   updateAction,
 } from '../services/integration-center.js';
-import { listAgentToolPermissions, setAgentToolPermission, listAgentIntegrationPermissions, setAgentIntegrationPermission } from '../services/integration-gateway.js';
+import {
+  listAgentToolPermissions,
+  setAgentToolPermission,
+  listAgentIntegrationPermissions,
+  setAgentIntegrationPermission,
+  setWorkspacePreferredCredential,
+  clearWorkspacePreferredCredential,
+  setAgentPreferredConnection,
+} from '../services/integration-gateway.js';
+import { assertConnectScopeAllowed, assertConnectionManageAllowed } from '../lib/rbac.js';
 import { dbQuery, withTenant } from '../db/index.js';
 import { emitEvent } from '../services/webhooks.js';
 import { handleComposioWebhook } from '../services/composio-platform.js';
@@ -68,22 +80,28 @@ integrationsRouter.get(
 integrationsRouter.get(
   '/composio/callback',
   asyncHandler(async (req, res) => {
-    const connectedAccountId = String(req.query.connected_account_id ?? req.query.connectedAccountId ?? '');
+    const first = (value: unknown) => (Array.isArray(value) ? value[0] : value);
     try {
-      if (!connectedAccountId) throw ApiError.badRequest('Composio did not return a connected account id');
-      const row = (
-        await dbQuery<{ org_id: string }>(
-          'SELECT org_id FROM integration_credentials WHERE external_account_id = $1 LIMIT 1',
-          [connectedAccountId],
-        )
-      ).rows[0];
-      if (!row) throw ApiError.notFound('This connection was not started from a workspace');
-      const result = await completeComposioConnection(row.org_id, connectedAccountId);
-      redirect(res, '/app/integrations', {
-        ...(result.ready ? { connected: 'composio' } : { pending: 'composio' }),
-        ...(result.accountLabel ? { account: result.accountLabel } : {}),
+      const result = await completeComposioCallback({
+        sessionUserId: req.auth?.user?.id ?? undefined,
+        state: req.query.state !== undefined ? String(first(req.query.state) ?? '') : undefined,
+        connectedAccountId:
+          req.query.connected_account_id !== undefined || req.query.connectedAccountId !== undefined
+            ? String(first(req.query.connected_account_id ?? req.query.connectedAccountId) ?? '')
+            : undefined,
+        status: req.query.status !== undefined ? String(first(req.query.status) ?? '') : undefined,
+        error: req.query.error !== undefined ? String(first(req.query.error_description ?? req.query.error) ?? '') : undefined,
       });
+      const params: Record<string, string> = result.ready
+        ? { connected: 'composio' }
+        : result.status === 'pending'
+          ? { pending: 'composio' }
+          : { failed: 'composio' };
+      if (result.accountLabel) params.account = result.accountLabel;
+      if (result.error) params.error = result.error.slice(0, 240);
+      redirect(res, '/app/integrations', params);
     } catch (error) {
+      logger.error('composio callback failed', { error: (error as Error).message, stack: (error as Error).stack });
       redirect(res, '/app/integrations', { error: (error as Error).message.slice(0, 240) });
     }
   }),
@@ -117,11 +135,12 @@ integrationsRouter.get(
   '/',
   requirePermission('integration.read'),
   asyncHandler(async (req, res) => {
-    const [integrations, connections] = await Promise.all([getCatalog(req.auth.orgId!), listConnections(req.auth.orgId!)]);
+    const [integrations, connections] = await Promise.all([getCatalog(req.auth.orgId!), listConnections(req.auth.orgId!, req.auth.user!.id)]);
+    const composioHealth = composioCatalogHealth();
     res.json({
       integrations,
       connections,
-      composio: { configured: composioConfigured() },
+      composio: { configured: composioConfigured(), ok: composioHealth.ok, message: composioHealth.message },
     });
   }),
 );
@@ -130,7 +149,7 @@ integrationsRouter.get(
   '/connections',
   requirePermission('integration.read'),
   asyncHandler(async (req, res) => {
-    res.json({ connections: await listConnections(req.auth.orgId!) });
+    res.json({ connections: await listConnections(req.auth.orgId!, req.auth.user!.id) });
   }),
 );
 
@@ -228,47 +247,80 @@ integrationsRouter.post(
 
 integrationsRouter.post(
   '/:id/oauth/start',
-  requirePermission('integration.connect'),
   asyncHandler(async (req, res) => {
     const input = z.object({ returnPath: z.string().max(200).optional(), connectionScope: connectionScopeSchema.optional() }).parse(req.body ?? {});
-    res.json(await beginOAuth(req.auth.orgId!, req.auth.user!.id, req.params.id, input.returnPath, input.connectionScope ?? 'org_workspace'));
+    const scope = input.connectionScope ?? 'personal';
+    assertConnectScopeAllowed(req.auth.role, scope);
+    res.json(await beginOAuth(req.auth.orgId!, req.auth.user!.id, req.params.id, input.returnPath, scope));
   }),
 );
 
 integrationsRouter.post(
   '/composio/:toolkit/start',
-  requirePermission('integration.connect'),
   asyncHandler(async (req, res) => {
     const toolkit = z.string().min(2).max(80).regex(/^[a-z0-9_-]+$/i).parse(req.params.toolkit);
-    const input = z.object({ connectionScope: connectionScopeSchema.optional() }).parse(req.body ?? {});
-    const scope = input.connectionScope ?? 'org_workspace';
+    const input = z
+      .object({ connectionScope: connectionScopeSchema.optional(), credentialId: z.string().uuid().optional() })
+      .parse(req.body ?? {});
+    const scope = input.connectionScope ?? 'personal';
+    assertConnectScopeAllowed(req.auth.role, scope);
     const member = scope === 'org_member'
       ? (await dbQuery<{ id: string }>('SELECT id FROM organization_members WHERE org_id = $1 AND user_id = $2', [req.auth.orgId!, req.auth.user!.id])).rows[0]?.id
       : undefined;
     if (scope === 'org_member' && !member) throw ApiError.forbidden('Organization membership not found.', 'agent_not_in_workspace');
-    res.json(await beginComposioConnect({
-      orgId: req.auth.orgId!,
-      ownership: scope,
-      userId: req.auth.user!.id,
-      memberId: member,
-      toolkitSlug: toolkit,
-    }));
+    const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+    const forwardedHost = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
+    const publicBaseUrl = forwardedHost ? `${forwardedProto || req.protocol || 'https'}://${forwardedHost}` : undefined;
+    try {
+      res.json(await beginComposioConnect({
+        orgId: req.auth.orgId!,
+        ownership: scope,
+        userId: req.auth.user!.id,
+        memberId: member,
+        toolkitSlug: toolkit,
+        publicBaseUrl,
+        credentialId: input.credentialId,
+      }));
+    } catch (error) {
+      logger.error('composio connect start failed', { orgId: req.auth.orgId, userId: req.auth.user!.id, toolkit, error: (error as Error).message });
+      throw error;
+    }
   }),
 );
 
 integrationsRouter.post(
   '/connections/:id/test',
-  requirePermission('integration.write'),
   asyncHandler(async (req, res) => {
+    const access = await getConnectionAccess(req.auth.orgId!, req.params.id);
+    if (!access) throw ApiError.notFound('Connection not found');
+    assertConnectionManageAllowed(req.auth.role, req.auth.user!.id, access, 'integration.write');
     const result = await testConnection(req.auth.orgId!, req.auth.user!.id, req.params.id);
     res.status(result.ok ? 200 : 502).json(result);
   }),
 );
 
+integrationsRouter.put(
+  '/connections/:id/preferred',
+  requirePermission('integration.write'),
+  asyncHandler(async (req, res) => {
+    res.json(await setWorkspacePreferredCredential(req.auth.orgId!, req.auth.user!.id, req.params.id));
+  }),
+);
+
+integrationsRouter.delete(
+  '/connections/:id/preferred',
+  requirePermission('integration.write'),
+  asyncHandler(async (req, res) => {
+    res.json(await clearWorkspacePreferredCredential(req.auth.orgId!, req.auth.user!.id, req.params.id));
+  }),
+);
+
 integrationsRouter.delete(
   '/connections/:id',
-  requirePermission('integration.disconnect'),
   asyncHandler(async (req, res) => {
+    const access = await getConnectionAccess(req.auth.orgId!, req.params.id);
+    if (!access) throw ApiError.notFound('Connection not found');
+    assertConnectionManageAllowed(req.auth.role, req.auth.user!.id, access, 'integration.disconnect');
     await revokeConnection(req.auth.orgId!, req.auth.user!.id, req.params.id);
     await emitEvent(req.auth.orgId!, 'integration.disconnected', { credentialId: req.params.id });
     res.json({ ok: true });
@@ -308,6 +360,24 @@ integrationsRouter.put(
     const input = z.object({ integrationId: z.string().min(1).max(120), enabled: z.boolean() }).parse(req.body);
     await setAgentIntegrationPermission(req.auth.orgId!, req.auth.user!.id, req.params.agentId, input.integrationId, input.enabled);
     res.json({ permissions: await listAgentIntegrationPermissions(req.auth.orgId!, req.params.agentId) });
+  }),
+);
+
+integrationsRouter.put(
+  '/agents/:agentId/preferred-account',
+  requirePermission('agent.integration_permissions'),
+  asyncHandler(async (req, res) => {
+    const input = z
+      .object({ integrationId: z.string().min(1).max(120), credentialId: z.string().uuid().nullable() })
+      .parse(req.body);
+    await setAgentPreferredConnection(
+      req.auth.orgId!,
+      req.auth.user!.id,
+      req.params.agentId,
+      input.integrationId,
+      input.credentialId,
+    );
+    res.json({ ok: true });
   }),
 );
 

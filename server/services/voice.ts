@@ -81,22 +81,32 @@ export async function updateVoiceProvider(orgId: string, userId: string, provide
   return withTenant({ orgId, userId }, async (q) => {
     const existing = await q.query<any>('SELECT * FROM voice_providers WHERE id = $1 AND org_id = $2', [providerId, orgId]);
     if (!existing.rows.length) throw ApiError.notFound('Voice provider not found');
-    if (input.baseUrl) await assertSafeUrl(input.baseUrl);
-    const apiKeyEnc = input.apiKey === '' ? null : input.apiKey ? encryptSecret(input.apiKey) : existing.rows[0].api_key_enc;
+    if (input.kind !== undefined && !(input.kind in DEFAULT_BASE)) throw ApiError.badRequest('Unsupported voice provider type');
+    const current = existing.rows[0];
+    let nextBaseUrl: string | null = input.baseUrl?.trim() || current.base_url || null;
+    if (input.kind && input.kind !== current.kind && !input.baseUrl?.trim()) {
+      nextBaseUrl = DEFAULT_BASE[input.kind as VoiceKind] || current.base_url || null;
+    }
+    if ((input.kind ?? current.kind) === 'custom' && !nextBaseUrl) {
+      throw ApiError.badRequest('A base URL is required for custom voice providers');
+    }
+    if (nextBaseUrl) await assertSafeUrl(nextBaseUrl);
+    const apiKeyEnc = input.apiKey === '' ? null : input.apiKey ? encryptSecret(input.apiKey) : current.api_key_enc;
     await q.query(
-      `UPDATE voice_providers SET name = COALESCE($2, name), base_url = COALESCE($3, base_url), api_key_enc = $4,
+      `UPDATE voice_providers SET name = COALESCE($2, name), kind = COALESCE($9, kind), base_url = COALESCE($3, base_url), api_key_enc = $4,
               api_key_hint = COALESCE($5, api_key_hint), extra_headers = COALESCE($6, extra_headers),
               capabilities = COALESCE($7, capabilities), is_enabled = COALESCE($8, is_enabled), updated_at = now()
        WHERE id = $1`,
       [
         providerId,
         input.name?.trim() || null,
-        input.baseUrl?.trim() || null,
+        nextBaseUrl,
         apiKeyEnc,
         input.apiKey ? maskSecret(input.apiKey) : null,
         input.extraHeaders ? JSON.stringify(input.extraHeaders) : null,
         input.capabilities ?? null,
         input.isEnabled ?? null,
+        input.kind ?? null,
       ],
     );
     await recordAudit(q, { orgId, actorUserId: userId, action: 'voice_provider.updated', resourceType: 'voice_provider', resourceId: providerId });

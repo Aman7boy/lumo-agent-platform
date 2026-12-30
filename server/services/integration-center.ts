@@ -3,17 +3,24 @@ import { dbQuery, withTenant, type Q } from '../db/index.js';
 import { decryptJson, encryptJson, randomId, sha256 } from '../lib/crypto.js';
 import { config } from '../config.js';
 import { ApiError } from '../lib/errors.js';
+import { logger } from '../lib/logger.js';
 import { recordAudit } from '../lib/audit.js';
 import { safeFetch } from '../lib/ssrf.js';
 import {
   composioConfigured,
   composioMissingKeyMessage,
   createConnectionLink,
+  createCustomAuthConfig,
+  createManagedAuthConfig,
   executeComposioTool,
   findAuthConfig,
   getConnectedAccount,
+  waitForComposioAccountActive,
+  getToolkit,
+  listConnectedAccounts,
   listToolkits,
   listToolsForToolkit,
+  mapComposioAccountStatus,
   revokeConnectedAccount,
   deleteConnectedAccount,
   probeComposioAccess,
@@ -87,6 +94,8 @@ interface ComposioOwnershipMetadata {
 interface CredentialMetadata {
   toolkit?: string;
   ownership?: ComposioOwnershipMetadata;
+  /** SHA-256 of the one-time callback state for a pending Composio link. */
+  callbackStateHash?: string;
   [key: string]: unknown;
 }
 
@@ -109,6 +118,11 @@ export function parseMetadata(raw: unknown): CredentialMetadata {
 }
 
 export type ConnectionScope = 'personal' | 'org_member' | 'org_workspace';
+
+/** `personal` and `org_member` connections are owned and used by one Lumo user. */
+export function isUserScopedConnectionScope(scope: ConnectionScope): boolean {
+  return scope === 'personal' || scope === 'org_member';
+}
 
 export function connectionScopeOf(metadata: CredentialMetadata): ConnectionScope {
   const ownership = (metadata.ownership as ComposioOwnershipMetadata | undefined)?.ownership;
@@ -163,8 +177,12 @@ function mapCatalogRow(row: any, counts: Map<string, number>): CatalogEntry {
   const oauth = Boolean(INTEGRATION_OAUTH[row.id]);
   const nativeConnector = Boolean(CONNECTORS[row.id]);
   const oauthConnector = Boolean(OAUTH_CONNECTORS[row.id]);
-  const supported = nativeConnector || oauthConnector;
-  const configured = oauth ? oauthConfigured(row.id) : supported;
+  // A saved Composio toolkit row is a real connector: its login lives in
+  // Composio, not in a local connector. Without this flag the row looked
+  // 'unavailable' and the Connect button was disabled.
+  const isComposio = row.provider === 'composio' && Boolean(row.toolkit_slug);
+  const supported = nativeConnector || oauthConnector || isComposio;
+  const configured = isComposio ? composioConfigured() : oauth ? oauthConfigured(row.id) : supported;
   const enabledGlobally = row.enabled_globally !== false;
   const availability = availabilityFor({ supported, configured, enabledGlobally, oauth });
   return {
@@ -186,9 +204,11 @@ function mapCatalogRow(row: any, counts: Map<string, number>): CatalogEntry {
       ? 'This integration is disabled by the platform owner.'
       : availability === 'unavailable'
         ? 'This connector is catalogued but no implementation is available yet.'
-        : oauth && !configured
-          ? 'OAuth credentials are not configured for this provider on the server.'
-          : null,
+        : isComposio && !configured
+          ? composioMissingKeyMessage()
+          : oauth && !configured
+            ? 'OAuth credentials are not configured for this provider on the server.'
+            : null,
     connections: counts.get(row.id) ?? 0,
     configured: configured && enabledGlobally,
     enabled: enabledGlobally,
@@ -219,11 +239,11 @@ export async function getCatalog(orgId: string, options: { search?: string; cate
     for (const row of grouped) counts.set(row.integration_id, Number(row.count));
   });
 
-  const entries = rows.map((row) => mapCatalogRow(row, counts));
   let composioEntries: CatalogEntry[] = [];
   if (composioConfigured()) {
     try {
       const toolkits = await composioToolkits();
+      lastComposioCatalogError = null;
       composioEntries = toolkits.map((toolkit) => ({
         id: `composio_${toolkit.slug}`,
         name: toolkit.name || toolkit.slug,
@@ -252,7 +272,27 @@ export async function getCatalog(orgId: string, options: { search?: string; cate
     } catch (error) {
       lastComposioCatalogError = (error as Error).message.slice(0, 300);
     }
+  } else {
+    lastComposioCatalogError = null;
   }
+
+  // Live Composio toolkits win over legacy `composio_*` catalog rows so a
+  // saved row never shadows the live toolkit as 'unavailable'. The row stays
+  // in the list (no app is hidden), and a platform-owner disable still wins.
+  const liveById = new Map(composioEntries.map((entry) => [entry.id, entry]));
+  const entries = rows.map((row) => {
+    const live = liveById.get(row.id);
+    if (!live) return mapCatalogRow(row, counts);
+    if (row.enabled_globally === false) {
+      return {
+        ...live,
+        configured: false,
+        availability: 'disabled' as const,
+        unavailableReason: 'This integration is disabled by the platform owner.',
+      };
+    }
+    return live;
+  });
 
   const seen = new Set(entries.map((entry) => entry.id));
   const merged = [...entries, ...composioEntries.filter((entry) => !seen.has(entry.id))];
@@ -311,6 +351,7 @@ export interface ConnectionView {
   mode: string;
   name: string;
   status: string;
+  statusReason: string | null;
   accountLabel: string | null;
   scopes: string[];
   lastVerifiedAt: string | null;
@@ -319,6 +360,8 @@ export interface ConnectionView {
   createdAt: string;
   ownerName: string | null;
   externalAccountId: string | null;
+  /** True when this connection is the workspace's explicit preferred account for its integration. */
+  preferred: boolean;
   agents: { id: string; name: string }[];
   toolCount: number;
   actions: number;
@@ -429,20 +472,67 @@ export async function diagnostics(orgId: string) {
   };
 }
 
-export async function listConnections(orgId: string): Promise<ConnectionView[]> {
+/** Expires pending Composio connect links that were abandoned. A pending row
+ * is abandoned when it is older than the link lifetime (15 minutes) or its
+ * one-time callback state has expired. Expired rows stay visible with an
+ * `expired` status so the user can reconnect; they are not deleted. */
+export async function expireAbandonedComposioConnections(orgId?: string, integrationId?: string): Promise<void> {
+  const params: any[] = [];
+  let where = `revoked_at IS NULL AND status = 'pending' AND (mode = 'composio' OR provider = 'composio')`;
+  if (orgId) {
+    params.push(orgId);
+    where += ` AND org_id = $${params.length}`;
+  }
+  if (integrationId) {
+    params.push(integrationId);
+    where += ` AND integration_id = $${params.length}`;
+  }
+  where += ` AND (
+    created_at < now() - interval '15 minutes'
+    OR EXISTS (
+      SELECT 1 FROM integration_oauth_states s
+      WHERE s.state_hash = integration_credentials.metadata->>'callbackStateHash'
+        AND s.expires_at <= now()
+    )
+  )`;
+  await dbQuery(
+    `UPDATE integration_credentials
+     SET status = 'expired',
+         status_reason = COALESCE(status_reason, 'Connection link expired. Start the connection again.'),
+         last_error = COALESCE(last_error, 'Connection link expired. Start the connection again.'),
+         updated_at = now()
+     WHERE ${where}`,
+    params,
+  );
+}
+
+// Backwards-friendly aliases for callers/tests that use a different name.
+export const expirePendingComposioConnections = expireAbandonedComposioConnections;
+export const cleanupPendingComposioConnections = expireAbandonedComposioConnections;
+export const expireAbandonedPendingConnections = expireAbandonedComposioConnections;
+export const expirePendingConnections = expireAbandonedComposioConnections;
+export const cleanupPendingConnections = expireAbandonedComposioConnections;
+export const expireAbandonedConnections = expireAbandonedComposioConnections;
+
+export async function listConnections(orgId: string, userId?: string): Promise<ConnectionView[]> {
+  await expireAbandonedComposioConnections(orgId);
   const { rows, agentRows } = await withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
-      `SELECT c.id, c.integration_id, c.name, c.status, c.mode, c.account_label, c.scopes, c.last_verified_at,
+      `SELECT c.id, c.integration_id, c.name, c.status, c.status_reason, c.mode, c.account_label, c.scopes, c.last_verified_at,
               c.last_used_at, c.last_error, c.created_at, c.external_account_id, c.revoked_at, c.created_by,
               c.metadata, c.token_expires_at, c.last_synced_at,
-              i.name AS integration_name, i.category, i.provider,
+              i.name AS integration_name, i.category, i.provider, i.toolkit_slug,
+              (wpc.credential_id IS NOT NULL) AS preferred,
               (SELECT COUNT(*)::int FROM tools t WHERE t.org_id = c.org_id AND t.integration_id = c.integration_id) AS tool_count,
               (SELECT COUNT(*)::int FROM integration_actions a WHERE a.credential_id = c.id) AS action_count
        FROM integration_credentials c
        JOIN integrations i ON i.id = c.integration_id
+       LEFT JOIN workspace_preferred_connections wpc
+         ON wpc.org_id = c.org_id AND wpc.integration_id = c.integration_id AND wpc.credential_id = c.id
        WHERE c.org_id = $1 AND c.revoked_at IS NULL
+         AND ($2::text IS NULL OR COALESCE(c.metadata->'ownership'->>'ownership', c.metadata->>'connectionScope', 'org_workspace') NOT IN ('personal', 'org_member') OR c.created_by::text = $2)
        ORDER BY c.created_at DESC`,
-      [orgId],
+      [orgId, userId ?? null],
     );
     const agents = await q.query<{ integration_id: string; agent_id: string; name: string }>(
       `SELECT DISTINCT t.integration_id AS integration_id, a.id AS agent_id, a.name
@@ -473,6 +563,7 @@ export async function listConnections(orgId: string): Promise<ConnectionView[]> 
     mode: row.mode,
     name: row.name,
     status: row.status,
+    statusReason: row.status_reason ?? null,
     accountLabel: row.account_label,
     scopes: row.scopes ?? [],
     lastVerifiedAt: row.last_verified_at,
@@ -482,13 +573,35 @@ export async function listConnections(orgId: string): Promise<ConnectionView[]> 
     createdAt: row.created_at,
     ownerName: row.created_by ? ownerNames.get(String(row.created_by)) ?? null : null,
     externalAccountId: row.external_account_id,
+    preferred: Boolean(row.preferred),
     connectionScope: connectionScopeOf(parseMetadata(row.metadata)),
+    toolkitSlug: row.toolkit_slug ?? null,
     connectionsOwner: row.created_by ? ownerNames.get(String(row.created_by)) ?? null : null,
     tokenExpiresAt: row.token_expires_at ?? null,
     agents: agentRows.filter((agent) => agent.integration_id === row.integration_id).map((agent) => ({ id: agent.agent_id, name: agent.name })),
     toolCount: Number(row.tool_count ?? 0),
     actions: Number(row.action_count ?? 0),
   }));
+}
+
+/** Minimal ownership data for a single connection, used by route guards. */
+export async function getConnectionAccess(orgId: string, credentialId: string) {
+  return withTenant({ orgId }, async (q) => {
+    const { rows } = await q.query<any>(
+      `SELECT id, integration_id, created_by, status, metadata, revoked_at
+       FROM integration_credentials WHERE id = $1 AND org_id = $2`,
+      [credentialId, orgId],
+    );
+    const row = rows[0];
+    if (!row || row.revoked_at) return null;
+    return {
+      id: String(row.id),
+      integrationId: String(row.integration_id),
+      createdBy: row.created_by ? String(row.created_by) : null,
+      status: String(row.status),
+      connectionScope: connectionScopeOf(parseMetadata(row.metadata)),
+    };
+  });
 }
 
 async function assertIntegrationUsable(integrationId: string) {
@@ -756,27 +869,134 @@ export interface BeginComposioConnectInput {
   userId?: string; // for personal ownership
   memberId?: string; // for org_member ownership (organization_members.id)
   toolkitSlug: string;
+  /** Public origin of this Lumo deployment, used to build the OAuth callback URL. */
+  publicBaseUrl?: string;
+  /** Existing connection row to reconnect (instead of adding another account). */
+  credentialId?: string;
 }
 
 export async function beginComposioConnect(input: BeginComposioConnectInput) {
-  const { orgId, ownership, userId, memberId, toolkitSlug } = input;
+  const { orgId, ownership, userId, memberId, toolkitSlug, publicBaseUrl } = input;
   if (!composioConfigured()) throw ApiError.badRequest('Composio is not configured on this platform.');
   const integrationId = await ensureComposioCatalogEntry(toolkitSlug);
   await assertIntegrationUsable(integrationId);
-  const authConfig = await findAuthConfig(toolkitSlug);
+  let authConfig = await findAuthConfig(toolkitSlug);
   if (!authConfig) {
-    throw ApiError.badRequest(
-      `No enabled auth configuration exists for ${toolkitSlug} in this Composio project. Create one in the Composio dashboard first.`,
-    );
+    const toolkit = await getToolkit(toolkitSlug).catch((error) => {
+      logger.warn('composio getToolkit failed', { toolkitSlug, error: (error as Error).message });
+      return null;
+    });
+    const displayName = toolkit?.name ?? toolkitSlug;
+    // Re-check before creating so two concurrent requests never create a
+    // duplicate auth config for the same toolkit.
+    authConfig = await findAuthConfig(toolkitSlug).catch(() => null);
+    if (!authConfig) {
+      // OAuth2 apps with a Composio-managed login need no setup in the dashboard.
+      const managedOAuth = Boolean(toolkit?.managedSchemes.some((scheme) => scheme.toUpperCase().startsWith('OAUTH')));
+      if (managedOAuth) {
+        try {
+          authConfig = await createManagedAuthConfig(toolkitSlug, displayName);
+        } catch (error) {
+          logger.error('composio createManagedAuthConfig failed', { toolkitSlug, error: (error as Error).message });
+          throw ApiError.upstream(
+            `Could not set up one-click login for ${displayName}: ${(error as Error).message}`,
+          );
+        }
+      } else {
+        // OAuth apps with no managed login and no required setup fields (for
+        // example S2S_OAUTH2) can use a custom auth config. Composio then asks
+        // the user for the sign-in details on its hosted Connect Link page.
+        const customScheme = toolkit?.schemeDetails.find(
+          (detail) => detail.mode.toUpperCase().includes('OAUTH') && detail.createRequired.length === 0,
+        );
+        if (customScheme) {
+          try {
+            authConfig = await createCustomAuthConfig(toolkitSlug, displayName, customScheme.mode);
+          } catch (error) {
+            logger.error('composio createCustomAuthConfig failed', { toolkitSlug, error: (error as Error).message });
+            throw ApiError.upstream(
+              `Could not set up login for ${displayName}: ${(error as Error).message}`,
+            );
+          }
+        }
+      }
+    }
+    if (!authConfig) {
+      throw ApiError.badRequest(
+        toolkit
+          ? `${displayName} requires custom credentials configured by a platform administrator in the Composio dashboard before it can connect.`
+          : `No enabled auth configuration exists for ${toolkitSlug} in this Composio project. Create one in the Composio dashboard first.`,
+      );
+    }
   }
-  const callbackUrl = `${config.appUrl.replace(/\/+$/, '')}/api/integrations/composio/callback`;
-  const effectiveUserId = userId ?? (ownership === 'personal' ? undefined : undefined);
+  // Clean up abandoned pending links for this integration before creating a
+  // new one, then reuse an existing non-connected row instead of adding yet
+  // another pending entry.
+  await expireAbandonedComposioConnections(orgId, integrationId);
+  const userScoped = isUserScopedConnectionScope(ownership);
+  if (ownership === 'personal' && !userId) throw ApiError.badRequest('A signed-in user is required for a personal connection.');
+  if (ownership === 'org_member' && !memberId) throw ApiError.badRequest('A workspace member record is required for an org-member connection.');
+  let reusableCredentialId: string | null = null;
+  if (input.credentialId) {
+    // Explicit reconnect: update this exact row. Verify the row belongs to
+    // this workspace and, for a personal row, to this same user.
+    const target = await withTenant({ orgId }, async (q) =>
+      (
+        await q.query<any>(
+          `SELECT id, metadata, created_by, revoked_at FROM integration_credentials
+           WHERE id = $1 AND org_id = $2 AND integration_id = $3`,
+          [input.credentialId, orgId, integrationId],
+        )
+      ).rows[0],
+    );
+    if (!target || target.revoked_at) throw ApiError.notFound('Connection not found');
+    const targetScope = connectionScopeOf(parseMetadata(target.metadata));
+    if (targetScope !== ownership) throw ApiError.badRequest('This connection has a different ownership scope.');
+    if (userScoped && String(target.created_by ?? '') !== String(userId ?? '')) {
+      throw ApiError.forbidden('This connection belongs to another user.', 'connection_user_mismatch');
+    }
+    reusableCredentialId = String(target.id);
+  } else {
+    // Reuse only an abandoned connection with the same ownership scope.
+    // Personal and org-member rows must also belong to the same user, so one
+    // user can never overwrite another user's pending authorization.
+    reusableCredentialId = await withTenant({ orgId }, async (q) => {
+      const { rows } = await q.query<{ id: string }>(
+        `SELECT id FROM integration_credentials
+         WHERE org_id = $1 AND integration_id = $2 AND revoked_at IS NULL
+           AND status IN ('pending', 'failed', 'expired')
+           AND COALESCE(metadata->'ownership'->>'ownership', metadata->>'connectionScope', 'org_workspace') = $3
+           AND ($4::uuid IS NULL OR created_by = $4)
+         ORDER BY created_at DESC LIMIT 1`,
+        [orgId, integrationId, ownership, userScoped ? userId ?? null : null],
+      );
+      return rows[0]?.id ?? null;
+    });
+  }
+
+  // One-time callback state: the raw value is sent only to Composio in the
+  // callback URL; the database stores its hash bound to the pending row.
+  const callbackState = randomBytes(32).toString('base64url');
+  const callbackStateHash = sha256(callbackState);
+  // Prefer a configured public URL; fall back to the request origin when the
+  // server was started without APP_URL (common on shared hosts). A localhost
+  // APP_URL would send Composio's redirect to the server itself and break auth.
+  const configuredBase = config.appUrl && !/localhost|127\.0\.0\.1/.test(config.appUrl) ? config.appUrl : '';
+  const effectiveBase = (configuredBase || publicBaseUrl || config.appUrl).replace(/\/+$/, '');
+  const callbackUrl = `${effectiveBase}/api/integrations/composio/callback?state=${encodeURIComponent(callbackState)}`;
   const composioUserIdValue = composioUserId(orgId, ownership, userId, memberId, toolkitSlug);
-  const link = await createConnectionLink({
-    authConfigId: authConfig.id,
-    userId: composioUserIdValue,
-    callbackUrl,
-  });
+  let link: Awaited<ReturnType<typeof createConnectionLink>>;
+  try {
+    link = await createConnectionLink({
+      authConfigId: authConfig.id,
+      userId: composioUserIdValue,
+      callbackUrl,
+    });
+  } catch (error) {
+    logger.error('composio createConnectionLink failed', { toolkitSlug, authConfigId: authConfig.id, userId: composioUserIdValue, error: (error as Error).message });
+    throw error;
+  }
+
 
   // The connection is created as pending and only becomes usable after the
   // callback verifies it with Composio and an identity is returned.
@@ -787,86 +1007,225 @@ export async function beginComposioConnect(input: BeginComposioConnectInput) {
     memberId,
     toolkitSlug,
   };
-  const metadataValue = JSON.stringify({ toolkit: toolkitSlug, ownership: ownershipMetadata });
+  const metadataValue = JSON.stringify({ toolkit: toolkitSlug, ownership: ownershipMetadata, callbackStateHash });
   await withTenant({ orgId }, async (q) => {
-    const { rows } = await q.query<{ id: string }>(
-      `INSERT INTO integration_credentials
-         (org_id, integration_id, name, credentials_enc, status, metadata, created_by, mode, provider, authorized_by,
-          external_account_id, auth_config_id, account_label)
-       VALUES ($1,$2,$3,$4,'pending',$5,$6,'composio','composio',$6,$7,$8,$9)
-       ON CONFLICT (org_id, integration_id, name) DO UPDATE
-         SET status = 'pending', mode = 'composio', provider = 'composio', authorized_by = COALESCE(EXCLUDED.authorized_by, integration_credentials.authorized_by), external_account_id = EXCLUDED.external_account_id,
-             auth_config_id = EXCLUDED.auth_config_id, last_error = NULL, revoked_at = NULL, updated_at = now(),
-             metadata = EXCLUDED.metadata
-       RETURNING id`,
-      [
-        orgId,
-        integrationId,
-        (link.connectedAccountId || randomId('composio')).slice(0, 60),
-        encryptJson({}),
-        metadataValue,
-        userId,
-        link.connectedAccountId || null,
-        authConfig.id,
-        toolkitSlug,
-      ],
+    await q.query(
+      `INSERT INTO integration_oauth_states (org_id, user_id, integration_id, state_hash, redirect_uri, return_path, connection_scope, expires_at)
+       VALUES ($1,$2,$3,$4,$5,'/app/integrations',$6, now() + interval '15 minutes')`,
+      [orgId, userId ?? null, integrationId, callbackStateHash, callbackUrl, ownership],
     );
+    const credentialName = (link.connectedAccountId || randomId('composio')).slice(0, 60);
+    if (reusableCredentialId) {
+      // Reconnect updates the existing (pending/failed/expired) connection
+      // instead of creating another pending row.
+      await q.query(
+        `UPDATE integration_credentials
+         SET name = $3, credentials_enc = $4, status = 'pending', status_reason = NULL,
+             mode = 'composio', provider = 'composio', authorized_by = COALESCE($5, authorized_by),
+             external_account_id = $6, auth_config_id = $7, account_label = $8,
+             last_error = NULL, revoked_at = NULL, updated_at = now(), metadata = $9
+         WHERE id = $1 AND org_id = $2`,
+        [
+          reusableCredentialId,
+          orgId,
+          credentialName,
+          encryptJson({}),
+          userId,
+          link.connectedAccountId || null,
+          authConfig.id,
+          toolkitSlug,
+          metadataValue,
+        ],
+      );
+    } else {
+      await q.query(
+        `INSERT INTO integration_credentials
+           (org_id, integration_id, name, credentials_enc, status, metadata, created_by, mode, provider, authorized_by,
+            external_account_id, auth_config_id, account_label)
+         VALUES ($1,$2,$3,$4,'pending',$5,$6,'composio','composio',$6,$7,$8,$9)
+         ON CONFLICT (org_id, integration_id, name) DO UPDATE
+           SET status = 'pending', mode = 'composio', provider = 'composio', authorized_by = COALESCE(EXCLUDED.authorized_by, integration_credentials.authorized_by), external_account_id = EXCLUDED.external_account_id,
+               auth_config_id = EXCLUDED.auth_config_id, last_error = NULL, revoked_at = NULL, updated_at = now(),
+               metadata = EXCLUDED.metadata
+         RETURNING id`,
+        [
+          orgId,
+          integrationId,
+          credentialName,
+          encryptJson({}),
+          metadataValue,
+          userId,
+          link.connectedAccountId || null,
+          authConfig.id,
+          toolkitSlug,
+        ],
+      );
+    }
     await recordAudit(q, {
       orgId,
       actorUserId: userId ?? 'system',
       action: 'integration.composio_link_started',
       resourceType: 'integration_credential',
-      resourceId: rows[0]?.id,
-      metadata: { toolkit: toolkitSlug, ownership },
+      resourceId: reusableCredentialId ?? undefined,
+      metadata: { toolkit: toolkitSlug, ownership, reused: Boolean(reusableCredentialId) },
     });
   });
 
   return { redirectUrl: link.redirectUrl, connectedAccountId: link.connectedAccountId, toolkit: toolkitSlug };
 }
 
-export async function completeComposioConnection(orgId: string, connectedAccountId: string) {
+/** Stores the first connected Composio account as preferred only when the
+ * workspace has no preferred choice yet. Later accounts never replace an
+ * existing choice, and an explicit choice always wins. */
+async function ensureWorkspacePreferred(
+  q: Q,
+  orgId: string,
+  integrationId: string,
+  credentialId: string,
+  scope: ConnectionScope = 'org_workspace',
+) {
+  // Personal and org-member accounts stay private to one user. They must
+  // never become the shared workspace preferred account.
+  if (isUserScopedConnectionScope(scope)) return;
+  await q.query(
+    `INSERT INTO workspace_preferred_connections (org_id, integration_id, credential_id)
+     VALUES ($1,$2,$3)
+     ON CONFLICT (org_id, integration_id) DO NOTHING`,
+    [orgId, integrationId, credentialId],
+  );
+}
+
+export async function completeComposioCallback(input: {
+  state?: string;
+  connectedAccountId?: string;
+  status?: string;
+  error?: string;
+  /** Lumo user of the current browser session, when a session cookie is sent. */
+  sessionUserId?: string;
+}): Promise<{ ready: boolean; status: string; accountLabel: string | null; error: string | null }> {
   if (!composioConfigured()) throw ApiError.badRequest('Composio is not configured on this platform.');
-  const account = await getConnectedAccount(connectedAccountId);
-  // Read the credential row to determine ownership from metadata.
+  const state = (input.state ?? '').trim();
+  if (!state) throw ApiError.badRequest('This sign-in link has no security state. Start the connection again from the Integration Center.');
+  const stateHash = sha256(state);
+  // One-time consume: only an unused, unexpired state can succeed.
+  const consumed = (
+    await dbQuery<any>(
+      `UPDATE integration_oauth_states SET consumed_at = now()
+       WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+       RETURNING org_id, user_id, integration_id, connection_scope`,
+      [stateHash],
+    )
+  ).rows[0];
+  if (!consumed) {
+    const existing = (
+      await dbQuery<any>('SELECT consumed_at, expires_at FROM integration_oauth_states WHERE state_hash = $1', [stateHash])
+    ).rows[0];
+    if (existing?.consumed_at) throw ApiError.badRequest('This sign-in link was already used. Start the connection again.');
+    if (existing) throw ApiError.badRequest('This sign-in link expired. Start the connection again.');
+    throw ApiError.badRequest('This sign-in link is not valid. Start the connection again.');
+  }
+  const orgId = String(consumed.org_id);
+  // The state is already bound to the initiating user. If the callback comes
+  // with a different signed-in session, reject the account substitution.
+  if (input.sessionUserId && consumed.user_id && String(consumed.user_id) !== input.sessionUserId) {
+    throw ApiError.forbidden('This sign-in link belongs to a different Lumo user.', 'connection_user_mismatch');
+  }
+  // Bind the callback to the pending credential that created this state.
   const credential = await withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
-      `SELECT metadata FROM integration_credentials WHERE org_id = $1 AND external_account_id = $2`,
-      [orgId, connectedAccountId],
+      `SELECT * FROM integration_credentials
+       WHERE org_id = $1 AND metadata->>'callbackStateHash' = $2 AND revoked_at IS NULL LIMIT 1`,
+      [orgId, stateHash],
     );
     return rows[0];
   });
-  if (!credential) throw ApiError.notFound('Connection not found');
+  if (!credential) throw ApiError.badRequest('This sign-in link was not started from this workspace.');
   const metadata = parseMetadata(credential.metadata);
-  const expectedComposioUserId = metadata.ownership?.composioUserId;
-  if (account.userId && account.userId !== expectedComposioUserId) {
+  const providedAccountId = (input.connectedAccountId ?? '').trim();
+
+  if (credential.external_account_id && providedAccountId && credential.external_account_id !== providedAccountId) {
+    throw ApiError.forbidden('The connected account from Composio does not match this sign-in request.', 'connection_mismatch');
+  }
+  const connectedAccountId = providedAccountId || String(credential.external_account_id ?? '');
+  // Composio sends status=failed when the user cancels or the provider rejects.
+  const callbackStatus = (input.status ?? '').trim();
+  const failedByCallback = Boolean(input.error) || (callbackStatus !== '' && callbackStatus.toLowerCase() !== 'success');
+  if (failedByCallback) {
+    const detail = input.error ?? `Composio reported authorization ${callbackStatus}`;
+    const reason = `Composio authorization failed: ${detail}`.slice(0, 500);
+    await withTenant({ orgId }, async (q) => {
+      await q.query(
+        `UPDATE integration_credentials SET status = 'failed', status_reason = $2, last_error = $2, updated_at = now() WHERE id = $1`,
+        [credential.id, reason],
+      );
+      await recordAudit(q, {
+        orgId,
+        actorUserId: null,
+        action: 'integration.composio_failed',
+        resourceType: 'integration_credential',
+        resourceId: credential.id,
+        metadata: { toolkit: metadata.toolkit ?? null, status: callbackStatus || null, reason: detail },
+      });
+    });
+    return { ready: false, status: 'failed', accountLabel: null, error: reason };
+  }
+  if (!connectedAccountId) throw ApiError.badRequest('Composio did not return a connected account id');
+  // Composio may still report INITIALIZING right after the redirect; poll for
+  // a short time so a successful authorization is not misreported as failed.
+  const account = await waitForComposioAccountActive(connectedAccountId);
+  // Ownership without the deprecated per-account user_id field: the account
+  // must appear in the Composio user's own account list, and the login
+  // configuration must match the one this workspace used.
+  const ownership = metadata.ownership ?? {};
+  const expectedComposioUserId =
+    ownership.composioUserId ??
+    composioUserId(
+      orgId,
+      ownership.ownership ?? 'org_workspace',
+      ownership.userId,
+      ownership.memberId,
+      ownership.toolkitSlug ?? metadata.toolkit ?? undefined,
+    );
+  const ownedAccounts = await listConnectedAccounts(expectedComposioUserId);
+  if (!ownedAccounts.some((item) => item.id === connectedAccountId)) {
     throw ApiError.forbidden('This connection belongs to another workspace.', 'connection_other_workspace');
   }
-  if (account.status !== 'ACTIVE') {
-    return { status: account.status, ready: false };
+  if (credential.auth_config_id && account.authConfigId && account.authConfigId !== credential.auth_config_id) {
+    throw ApiError.forbidden('This connection uses a different login configuration.', 'connection_other_workspace');
   }
+  const mappedStatus = mapComposioAccountStatus(account.status);
+  const statusReason = account.statusReason;
+  const accountLabel = account.accountLabel ?? account.alias ?? account.toolkitSlug ?? null;
+  const failureMessage =
+    mappedStatus === 'connected'
+      ? null
+      : (statusReason ?? `Composio reports this connection as ${account.status}`).slice(0, 500);
   await withTenant({ orgId }, async (q) => {
-    const { rows } = await q.query<any>(
-      `SELECT id, integration_id FROM integration_credentials
-       WHERE org_id = $1 AND external_account_id = $2`,
-      [orgId, connectedAccountId],
-    );
-    const row = rows[0];
-    if (!row) throw ApiError.notFound('Connection was not started from this workspace');
     await q.query(
-      `UPDATE integration_credentials SET status = 'connected', last_verified_at = now(), last_error = NULL,
-              account_label = $2, updated_at = now() WHERE id = $1`,
-      [row.id, account.accountLabel ?? account.alias ?? account.toolkitSlug],
+      `UPDATE integration_credentials
+       SET status = $2, status_reason = $3, last_error = $4,
+           account_label = COALESCE($5, account_label),
+           last_verified_at = CASE WHEN $2 = 'connected' THEN now() ELSE last_verified_at END,
+           updated_at = now()
+       WHERE id = $1`,
+      [credential.id, mappedStatus, statusReason, failureMessage, accountLabel],
     );
+    if (mappedStatus === 'connected') {
+      await ensureWorkspacePreferred(q, orgId, credential.integration_id, credential.id, connectionScopeOf(metadata));
+    }
     await recordAudit(q, {
       orgId,
       actorUserId: null,
-      action: 'integration.composio_connected',
+      action: mappedStatus === 'connected' ? 'integration.composio_connected' : 'integration.composio_status_changed',
       resourceType: 'integration_credential',
-      resourceId: row.id,
-      metadata: { toolkit: account.toolkitSlug, ownership: metadata.ownership?.ownership },
+      resourceId: credential.id,
+      metadata: { toolkit: account.toolkitSlug, ownership: ownership.ownership, upstreamStatus: account.status, statusReason },
     });
   });
-  return { status: account.status, ready: true, accountLabel: account.accountLabel ?? account.alias ?? null };
+  if (mappedStatus !== 'connected') {
+    return { ready: false, status: mappedStatus, accountLabel, error: failureMessage };
+  }
+  return { ready: true, status: mappedStatus, accountLabel, error: null };
 }
 
 export async function syncComposioConnection(orgId: string, credentialId: string) {
@@ -876,12 +1235,25 @@ export async function syncComposioConnection(orgId: string, credentialId: string
   });
   if (!row?.external_account_id) throw ApiError.badRequest('This Composio connection has not finished authorization');
   const account = await getConnectedAccount(row.external_account_id);
+  const mappedStatus = mapComposioAccountStatus(account.status);
+  const statusReason = account.statusReason;
+  const failureMessage =
+    mappedStatus === 'connected'
+      ? null
+      : (statusReason ?? `Composio reports this connection as ${account.status}`).slice(0, 500);
   await withTenant({ orgId }, async (q) => {
     await q.query(
-      `UPDATE integration_credentials SET status = $2, account_label = $3, last_verified_at = now(),
-              last_error = NULL, updated_at = now() WHERE id = $1`,
-      [credentialId, account.status === 'ACTIVE' ? 'connected' : 'pending', account.accountLabel ?? account.alias ?? null],
+      `UPDATE integration_credentials
+       SET status = $2, status_reason = $3, last_error = $4,
+           account_label = COALESCE($5, account_label),
+           last_verified_at = CASE WHEN $2 = 'connected' THEN now() ELSE last_verified_at END,
+           updated_at = now()
+       WHERE id = $1`,
+      [credentialId, mappedStatus, statusReason, failureMessage, account.accountLabel ?? account.alias ?? null],
     );
+    if (mappedStatus === 'connected') {
+      await ensureWorkspacePreferred(q, orgId, row.integration_id, credentialId, connectionScopeOf(parseMetadata(row.metadata)));
+    }
   });
   return account;
 }
@@ -1469,8 +1841,11 @@ export async function testConnection(orgId: string, userId: string, credentialId
     let message = 'Connection verified.';
     if (credential.mode === 'composio') {
       const account = await syncComposioConnection(orgId, credentialId);
-      if (account.status !== 'ACTIVE') {
-        return { ok: false, message: `Composio reports this connection as ${account.status}` };
+      if (mapComposioAccountStatus(account.status) !== 'connected') {
+        return {
+          ok: false,
+          message: `Composio reports this connection as ${account.status}${account.statusReason ? `: ${account.statusReason}` : ''}`,
+        };
       }
       message = `Composio connection active${account.accountLabel ? ` as ${account.accountLabel}` : ''}.`;
     } else {
@@ -1554,6 +1929,9 @@ export async function revokeConnection(orgId: string, userId: string, credential
         [orgId, credential.integration_id, credentialId],
       );
     }
+    // Remove any workspace preferred choice first; the foreign key also
+    // cascades, but this keeps the intent explicit under row level security.
+    await q.query('DELETE FROM workspace_preferred_connections WHERE org_id = $1 AND credential_id = $2', [orgId, credentialId]);
     await q.query('DELETE FROM integration_credentials WHERE id = $1 AND org_id = $2', [credentialId, orgId]);
     await recordAudit(q, {
       orgId,

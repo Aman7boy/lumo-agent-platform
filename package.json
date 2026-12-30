@@ -28,7 +28,8 @@
     "test:ai": "tsx tests/ai-providers.test.ts",
     "test:db": "tsx tests/db-resilience.test.ts",
     "test:configuration": "tsx tests/configuration.test.ts",
-    "test:google-workspace": "tsx tests/google-workspace.test.ts"
+    "test:google-workspace": "tsx tests/google-workspace.test.ts",
+    "test:individual-oauth": "tsx tests/individual-user-oauth.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1186.0",

@@ -1,6 +1,6 @@
 import { ApiError } from './errors.js';
 import { logger } from './logger.js';
-import { currentComposioSettings, type ComposioPlatformSettings } from './composio-settings-store.js';
+import { currentComposioSettings, getComposioSettings, type ComposioPlatformSettings } from './composio-settings-store.js';
 
 /**
  * Composio REST API v3.1 client.
@@ -99,15 +99,18 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
       const slug = (body as ComposioErrorBody | null)?.error?.slug;
       const message = describeError(response.status, (body ?? {}) as ComposioErrorBody, text);
       const hint = permissionHint(response.status, slug);
-      logger.warn('composio request failed', { path, status: response.status, slug: slug ?? null });
-      throw ApiError.upstream(hint ? `${message} ${hint}` : message);
+      logger.warn('composio request failed', { path, status: response.status, slug: slug ?? null, message, body: text.slice(0, 1000) });
+      throw ApiError.upstream(hint ? `${message} ${hint}` : message, { upstreamStatus: response.status, upstreamSlug: slug ?? null });
     }
     return body as T;
   } catch (error) {
     if ((error as Error).name === 'AbortError') {
       throw ApiError.upstream(`Composio did not respond within ${TIMEOUT_MS}ms`);
     }
-    throw error;
+    if (error instanceof ApiError) throw error;
+    const cause = error as Error & { cause?: { code?: string; message?: string } };
+    const detail = cause.cause?.code ?? cause.cause?.message ?? cause.message;
+    throw ApiError.upstream(`Could not reach Composio: ${detail}`);
   } finally {
     clearTimeout(timer);
   }
@@ -133,9 +136,11 @@ function mapToolkit(raw: any): ComposioToolkit {
     categories: Array.isArray(meta?.categories)
       ? meta.categories.map((category: any) => String(category?.name ?? category?.slug ?? category)).filter(Boolean)
       : [],
-    authSchemes: Array.isArray(raw?.auth_schemes)
+    authSchemes: Array.isArray(raw?.auth_schemes) && raw.auth_schemes.length
       ? raw.auth_schemes.map((scheme: any) => String(scheme?.scheme ?? scheme?.name ?? scheme))
-      : [],
+      : Array.isArray(raw?.auth_config_details)
+        ? raw.auth_config_details.map((detail: any) => String(detail?.mode ?? '')).filter(Boolean)
+        : [],
     toolsCount: raw?.tools_count ?? raw?.meta?.tools_count ?? null,
   };
 }
@@ -215,23 +220,136 @@ export interface ComposioAuthConfig {
   scheme: string;
   isComposioManaged: boolean;
   status: string;
+  toolkitSlug: string | null;
+}
+
+function mapAuthConfig(raw: any): ComposioAuthConfig | null {
+  if (!raw?.id) return null;
+  const status = String(raw?.status ?? 'ENABLED');
+  // Only ENABLED auth configs may be used to start a connection.
+  if (status.toUpperCase() !== 'ENABLED') return null;
+  return {
+    id: String(raw.id),
+    scheme: String(raw.auth_scheme ?? raw.authScheme ?? raw.scheme ?? ''),
+    isComposioManaged: Boolean(raw.is_composio_managed),
+    status,
+    toolkitSlug: raw?.toolkit?.slug ? String(raw.toolkit.slug) : raw?.toolkit_slug ? String(raw.toolkit_slug) : null,
+  };
+}
+
+async function authConfigsForToolkit(toolkitSlug: string): Promise<ComposioAuthConfig[]> {
+  const data = await request<{ items?: any[] }>('/auth_configs', {
+    query: { toolkit_slug: toolkitSlug, limit: 100 },
+  });
+  return (data.items ?? []).map(mapAuthConfig).filter((item): item is ComposioAuthConfig => item !== null);
 }
 
 export async function findAuthConfig(toolkitSlug: string): Promise<ComposioAuthConfig | null> {
-  const data = await request<{ items?: any[] }>('/auth_configs', {
-    query: { toolkit_slug: toolkitSlug, is_composio_managed: true, limit: 50 },
-  });
-  const items = (data.items ?? []).filter((item) => item?.id && item?.status !== 'DISABLED');
-  // Prefer a Composio-managed OAuth config, then any enabled config.
+  const items = await authConfigsForToolkit(toolkitSlug);
+  // Prefer a Composio-managed OAuth config, then any OAuth config, then any enabled config.
   const chosen =
-    items.find((item) => item.is_composio_managed && String(item.auth_scheme ?? '').startsWith('OAUTH')) ?? items[0];
-  if (!chosen) return null;
+    items.find((item) => item.isComposioManaged && item.scheme.toUpperCase().startsWith('OAUTH')) ??
+    items.find((item) => item.scheme.toUpperCase().startsWith('OAUTH')) ??
+    items[0];
+  return chosen ?? null;
+}
+
+/**
+ * Creates a Composio-managed auth config for an OAuth2 toolkit, so a user can
+ * click Connect without a manual step in the Composio dashboard.
+ */
+export async function createManagedAuthConfig(toolkitSlug: string, name: string): Promise<ComposioAuthConfig> {
+  const data = await request<any>('/auth_configs', {
+    method: 'POST',
+    body: {
+      toolkit: { slug: toolkitSlug },
+      auth_config: { type: 'use_composio_managed_auth', name },
+    },
+  });
+  const mapped = mapAuthConfig(data?.auth_config ?? data);
+  if (!mapped) throw ApiError.upstream(`Composio did not return an auth configuration for ${toolkitSlug}`);
+  return { ...mapped, toolkitSlug: mapped.toolkitSlug ?? toolkitSlug };
+}
+
+/**
+ * Creates a custom auth config for a toolkit. Used when the toolkit has no
+ * Composio-managed login (for example S2S_OAUTH2 apps whose host and OAuth
+ * client are entered by the user on the Composio Connect Link page).
+ */
+export async function createCustomAuthConfig(
+  toolkitSlug: string,
+  name: string,
+  authScheme: string,
+): Promise<ComposioAuthConfig> {
+  const data = await request<any>('/auth_configs', {
+    method: 'POST',
+    body: {
+      toolkit: { slug: toolkitSlug },
+      auth_config: { type: 'use_custom_auth', name, authScheme },
+    },
+  });
+  const mapped = mapAuthConfig(data?.auth_config ?? data);
+  if (!mapped) throw ApiError.upstream(`Composio did not return an auth configuration for ${toolkitSlug}`);
   return {
-    id: String(chosen.id),
-    scheme: String(chosen.auth_scheme ?? ''),
-    isComposioManaged: Boolean(chosen.is_composio_managed),
-    status: String(chosen.status ?? 'ENABLED'),
+    ...mapped,
+    scheme: mapped.scheme || authScheme,
+    toolkitSlug: mapped.toolkitSlug ?? toolkitSlug,
   };
+}
+
+export interface ComposioAuthSchemeDetail {
+  mode: string;
+  /** Fields needed to create the auth config (for example client_id/secret). */
+  createRequired: string[];
+  /** Fields the user fills on the Connect Link page (for example host/client). */
+  initRequired: string[];
+}
+
+export interface ComposioToolkitDetail {
+  slug: string;
+  name: string;
+  authSchemes: string[];
+  /** Schemes for which Composio can provide the login app. */
+  managedSchemes: string[];
+  schemeDetails: ComposioAuthSchemeDetail[];
+}
+
+function fieldNames(list: any): string[] {
+  return Array.isArray(list) ? list.map((field: any) => String(field?.name ?? field)).filter(Boolean) : [];
+}
+
+export async function getToolkit(toolkitSlug: string): Promise<ComposioToolkitDetail | null> {
+  try {
+    const raw = await request<any>(`/toolkits/${encodeURIComponent(toolkitSlug)}`);
+    const meta = raw?.meta ?? {};
+    const schemeDetails: ComposioAuthSchemeDetail[] = Array.isArray(raw?.auth_config_details)
+      ? raw.auth_config_details
+          .map((detail: any) => ({
+            mode: String(detail?.mode ?? ''),
+            createRequired: fieldNames(detail?.fields?.auth_config_creation?.required),
+            initRequired: fieldNames(detail?.fields?.connected_account_initiation?.required),
+          }))
+          .filter((detail: ComposioAuthSchemeDetail) => detail.mode)
+      : [];
+    const schemes = Array.isArray(raw?.auth_schemes) && raw.auth_schemes.length
+      ? raw.auth_schemes.map((scheme: any) => String(scheme?.scheme ?? scheme?.name ?? scheme)).filter(Boolean)
+      : schemeDetails.map((detail) => detail.mode);
+    const managedSchemes = Array.isArray(raw?.composio_managed_auth_schemes)
+      ? raw.composio_managed_auth_schemes.map((scheme: any) => String(scheme)).filter(Boolean)
+      : Array.isArray(raw?.composio_managed_auth)
+        ? raw.composio_managed_auth.map((managed: any) => String(managed?.mode ?? '')).filter(Boolean)
+        : [];
+    return {
+      slug: String(raw?.slug ?? toolkitSlug),
+      name: String(meta?.name ?? raw?.name ?? toolkitSlug),
+      authSchemes: schemes,
+      managedSchemes,
+      schemeDetails,
+    };
+  } catch (error) {
+    if ((error as ApiError).status === 404) return null;
+    throw error;
+  }
 }
 
 export interface ComposioLink {
@@ -267,10 +385,39 @@ export async function createConnectionLink(input: {
 export interface ComposioConnectedAccount {
   id: string;
   status: string;
+  statusReason: string | null;
   toolkitSlug: string;
+  authConfigId: string | null;
+  /** Deprecated upstream field. Kept for diagnostics only; not used for ownership. */
   userId: string | null;
   alias: string | null;
   accountLabel: string | null;
+}
+
+export type ComposioConnectionState = 'pending' | 'connected' | 'failed' | 'expired' | 'revoked' | 'error';
+
+/**
+ * Maps a Composio connected-account status to a Lumo credential status.
+ * ACTIVE -> connected, INITIALIZING/INITIATED -> pending, FAILED -> failed,
+ * EXPIRED -> expired, REVOKED -> revoked, INACTIVE/unknown -> error.
+ */
+export function mapComposioAccountStatus(status: string | null | undefined): ComposioConnectionState {
+  switch (String(status ?? '').toUpperCase()) {
+    case 'ACTIVE':
+      return 'connected';
+    case 'INITIALIZING':
+    case 'INITIATED':
+      return 'pending';
+    case 'FAILED':
+      return 'failed';
+    case 'EXPIRED':
+      return 'expired';
+    case 'REVOKED':
+      return 'revoked';
+    case 'INACTIVE':
+    default:
+      return 'error';
+  }
 }
 
 function mapAccount(raw: any): ComposioConnectedAccount {
@@ -278,7 +425,13 @@ function mapAccount(raw: any): ComposioConnectedAccount {
   return {
     id: String(raw?.id ?? ''),
     status: String(raw?.status ?? 'INITIALIZING'),
+    statusReason: raw?.status_reason ? String(raw.status_reason) : null,
     toolkitSlug: String(toolkit?.slug ?? raw?.toolkit_slug ?? ''),
+    authConfigId: raw?.auth_config_id
+      ? String(raw.auth_config_id)
+      : raw?.auth_config?.id
+        ? String(raw.auth_config.id)
+        : null,
     userId: raw?.user_id ?? null,
     alias: raw?.alias ?? null,
     accountLabel:
@@ -295,9 +448,30 @@ export async function getConnectedAccount(id: string): Promise<ComposioConnected
   return mapAccount(data);
 }
 
+export async function waitForComposioAccountActive(
+  id: string,
+  timeoutMs = 10000,
+): Promise<ComposioConnectedAccount> {
+  const deadline = Date.now() + timeoutMs;
+  let account = await getConnectedAccount(id);
+  while (
+    (account.status.toUpperCase() === 'INITIALIZING' || account.status.toUpperCase() === 'INITIATED') &&
+    Date.now() < deadline
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    account = await getConnectedAccount(id);
+  }
+  return account;
+}
+
+/**
+ * Lists the accounts owned by one Composio user id using the documented
+ * `user_ids` filter. This is the ownership proof used instead of the
+ * deprecated per-account `user_id` field.
+ */
 export async function listConnectedAccounts(userId: string): Promise<ComposioConnectedAccount[]> {
   const data = await request<{ items?: any[] }>('/connected_accounts', {
-    query: { user_ids: userId, account_type: 'PRIVATE', limit: 100 },
+    query: { user_ids: userId, limit: 100 },
   });
   return (data.items ?? []).map(mapAccount);
 }
@@ -321,17 +495,49 @@ export async function deleteConnectedAccount(id: string): Promise<void> {
  * console can test a key before saving it.
  */
 export async function probeComposioAccess(overrides: { apiKey?: string; baseUrl?: string } = {}): Promise<{ ok: boolean; message: string; status: number }> {
+  if (!overrides.apiKey && !overrides.baseUrl) {
+    // Load the saved platform settings first so the database values win over env.
+    await getComposioSettings().catch(() => undefined);
+  }
   const settings = currentComposioSettings();
   const apiKey = overrides.apiKey ?? settings.apiKey;
   if (!apiKey) return { ok: false, message: composioMissingKeyMessage(), status: 0 };
   try {
     await request<any>('/toolkits', { query: { limit: 1 }, apiKey, baseUrl: overrides.baseUrl });
-    return { ok: true, message: 'Composio API key accepted; toolkit listing succeeded.', status: 200 };
   } catch (error) {
     const message = (error as Error).message;
     const status = (error as ApiError).status ?? 502;
     return { ok: false, message, status };
   }
+  // A read-only key passes the probe above but cannot create connections, which
+  // is the operation the Integration Center needs. Verify write permission with
+  // a deliberately invalid auth config: a key with write access gets a 404,
+  // while a read-only key gets 403 before the resource is even looked up.
+  // Skip this for the local mock server so hermetic tests are not affected.
+  const isMock = apiKey === 'mock-composio-key' || /127\.0\.0\.1|localhost/.test(overrides.baseUrl ?? settings.baseUrl ?? '');
+  if (!isMock) {
+    try {
+      await request<any>('/connected_accounts/link', {
+        method: 'POST',
+        apiKey,
+        baseUrl: overrides.baseUrl,
+        body: { auth_config_id: 'ac_permission_probe', user_id: 'permission_probe', callback_url: 'https://example.com/probe' },
+      });
+    } catch (error) {
+      const details = (error as ApiError).details as { upstreamStatus?: number } | undefined;
+      const status = details?.upstreamStatus ?? (error as ApiError).status ?? 502;
+      if (status === 403) {
+        return {
+          ok: false,
+          message:
+            'The Composio API key is read-only. It can list toolkits but cannot create connections. Replace it with a project key that has connected-accounts write permission (Composio dashboard → API Keys).',
+          status: 403,
+        };
+      }
+      // Any other status (404/400) means the key passed the permission check.
+    }
+  }
+  return { ok: true, message: 'Composio API key accepted; toolkit listing and connection creation are allowed.', status: 200 };
 }
 
 export interface ComposioExecuteResult {

@@ -135,6 +135,11 @@ export class OpenAiCompatibleAdapter implements AiAdapter {
       timeoutMs: Math.min(this.config.timeoutMs, 30000),
     });
     if (!response.ok) throw ApiError.upstream(providerError(response.status, response.text));
+    if (response.data === null) {
+      throw ApiError.upstream(
+        `The endpoint returned HTTP ${response.status} but not JSON. Check the base URL: use the API address, not the provider's website.`,
+      );
+    }
     const list = Array.isArray(response.data?.data) ? response.data.data : Array.isArray(response.data) ? response.data : [];
     return list
       .map((model: any) => ({
@@ -147,6 +152,9 @@ export class OpenAiCompatibleAdapter implements AiAdapter {
 
   async test(): Promise<string> {
     const models = await this.listModels();
+    if (!models.length) {
+      throw ApiError.upstream('The endpoint replied but listed no models. Check the base URL and the API key.');
+    }
     return `Connected. ${models.length} model${models.length === 1 ? '' : 's'} available.`;
   }
 }

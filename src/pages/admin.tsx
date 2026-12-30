@@ -6,6 +6,7 @@ import {
   Building2,
   Check,
   CreditCard,
+  Pencil,
   Plus,
   Search,
   ShieldAlert,
@@ -131,6 +132,7 @@ export default function AdminPage() {
   const [orgPage, setOrgPage] = useState(1);
   const [planOpen, setPlanOpen] = useState(false);
   const [providerOpen, setProviderOpen] = useState(false);
+  const [providerEdit, setProviderEdit] = useState<SystemProvider | null>(null);
   const [confirm, setConfirm] = useState<{ label: string; description: string; run: () => void } | null>(null);
 
   const isAdmin = Boolean(me?.user?.isPlatformAdmin);
@@ -617,7 +619,7 @@ export default function AdminPage() {
             title="Platform providers"
             description="System-wide AI providers available to every workspace without their own key."
             action={
-              <Button size="sm" variant="outline" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setProviderOpen(true)}>
+              <Button size="sm" variant="outline" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => { setProviderEdit(null); setProviderOpen(true); }}>
                 Add provider
               </Button>
             }
@@ -659,6 +661,14 @@ export default function AdminPage() {
                       </Td>
                       <Td>
                         <div className="flex justify-end gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<Pencil className="h-3.5 w-3.5" />}
+                            onClick={() => { setProviderOpen(false); setProviderEdit(provider); }}
+                          >
+                            Edit
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
@@ -859,45 +869,58 @@ export default function AdminPage() {
         </form>
       </Modal>
 
-      <Modal open={providerOpen} onClose={() => setProviderOpen(false)} title="Add platform provider">
+      <Modal
+        open={providerOpen || Boolean(providerEdit)}
+        onClose={() => { setProviderOpen(false); setProviderEdit(null); }}
+        title={providerEdit ? `Edit platform provider · ${providerEdit.name}` : 'Add platform provider'}
+      >
         <form
+          key={providerEdit?.id ?? 'new'}
           className="space-y-3"
           onSubmit={async (event) => {
             event.preventDefault();
             const form = new FormData(event.currentTarget);
+            const apiKey = String(form.get('apiKey') ?? '').trim();
+            const body: Record<string, unknown> = {
+              name: String(form.get('name') ?? '').trim(),
+              kind: String(form.get('kind') ?? 'openai'),
+              baseUrl: String(form.get('baseUrl') ?? '').trim() || null,
+            };
+            // An empty key field keeps the stored key when editing.
+            if (apiKey) body.apiKey = apiKey;
+            else if (!providerEdit) body.apiKey = null;
             try {
-              await api('/admin/providers', {
-                method: 'POST',
-                body: {
-                  name: String(form.get('name') ?? '').trim(),
-                  kind: String(form.get('kind') ?? 'openai'),
-                  baseUrl: String(form.get('baseUrl') ?? '').trim() || null,
-                  apiKey: String(form.get('apiKey') ?? '').trim() || null,
-                },
-              });
+              if (providerEdit) {
+                await api(`/admin/providers/${providerEdit.id}`, { method: 'PATCH', body });
+              } else {
+                await api('/admin/providers', { method: 'POST', body });
+              }
               setProviderOpen(false);
+              setProviderEdit(null);
               invalidate();
-              push({ tone: 'success', title: 'Platform provider added' });
+              push({ tone: 'success', title: providerEdit ? 'Platform provider updated' : 'Platform provider added' });
             } catch (err) {
-              push({ tone: 'error', title: 'Could not add provider', description: (err as Error).message });
+              push({ tone: 'error', title: providerEdit ? 'Could not update provider' : 'Could not add provider', description: (err as Error).message });
             }
           }}
         >
-          <Field label="Name"><Input name="name" required /></Field>
+          <Field label="Name"><Input name="name" required defaultValue={providerEdit?.name ?? ''} /></Field>
           <Field label="Kind">
-            <Select name="kind" defaultValue="openai">
+            <Select name="kind" defaultValue={providerEdit?.kind ?? 'openai'}>
               <option value="openai">OpenAI</option>
-              <option value="openai_compatible">OpenAI-compatible</option>
+              <option value="openai_compatible">Custom endpoint (OpenAI-compatible API)</option>
               <option value="anthropic">Anthropic</option>
               <option value="gemini">Gemini</option>
               <option value="ollama">Ollama</option>
             </Select>
           </Field>
-          <Field label="Base URL" hint="optional"><Input name="baseUrl" placeholder="https://api.openai.com/v1" /></Field>
-          <Field label="API key"><Input name="apiKey" type="password" autoComplete="off" /></Field>
+          <Field label="Base URL" hint="optional"><Input name="baseUrl" defaultValue={providerEdit?.base_url ?? ''} placeholder="https://api.openai.com/v1" /></Field>
+          <Field label="API key" hint={providerEdit ? 'leave blank to keep the saved key' : 'optional'}>
+            <Input name="apiKey" type="password" autoComplete="off" placeholder={providerEdit?.api_key_hint ?? ''} />
+          </Field>
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <Button type="button" variant="ghost" onClick={() => setProviderOpen(false)}>Cancel</Button>
-            <Button type="submit" variant="primary">Add provider</Button>
+            <Button type="button" variant="ghost" onClick={() => { setProviderOpen(false); setProviderEdit(null); }}>Cancel</Button>
+            <Button type="submit" variant="primary">{providerEdit ? 'Save changes' : 'Add provider'}</Button>
           </div>
         </form>
       </Modal>

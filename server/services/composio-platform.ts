@@ -275,11 +275,12 @@ export async function handleComposioWebhook(input: {
     ).rows[0];
     if (row) {
       await withTenant({ orgId: row.org_id }, async (q) => {
+        const reason = typeof data?.status_reason === 'string' && data.status_reason ? data.status_reason : 'Composio reports this connection expired. Reconnect it in the Integration Center.';
         await q.query(
           `UPDATE integration_credentials
-           SET status = 'error', last_error = $2, updated_at = now()
+           SET status = 'expired', status_reason = $2, last_error = $2, updated_at = now()
            WHERE id = $1 AND org_id = $3`,
-          [row.id, 'Composio reports this connection expired. Reconnect it in the Integration Center.', row.org_id],
+          [row.id, reason.slice(0, 500), row.org_id],
         );
         await recordAudit(q, {
           orgId: row.org_id,
@@ -304,7 +305,7 @@ export async function handleComposioWebhook(input: {
     if (row && row.status !== 'connected') {
       await withTenant({ orgId: row.org_id }, async (q) => {
         await q.query(
-          `UPDATE integration_credentials SET status = 'connected', last_verified_at = now(), last_error = NULL, updated_at = now()
+          `UPDATE integration_credentials SET status = 'connected', status_reason = NULL, last_verified_at = now(), last_error = NULL, updated_at = now()
            WHERE id = $1 AND org_id = $2`,
           [row.id, row.org_id],
         );

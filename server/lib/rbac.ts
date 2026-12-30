@@ -31,6 +31,7 @@ export const PERMISSIONS = [
   'integration.read',
   'integration.write',
   'integration.connect',
+  'integration.self_connect',
   'integration.disconnect',
   'agent.tool_permissions',
   'agent.integration_permissions',
@@ -82,6 +83,9 @@ const MEMBER: Permission[] = [
   'knowledge.write',
   'document.write',
   'workflow.run',
+  // Any active member can authorize their own account. Shared workspace
+  // connections still need `integration.connect` (owner/admin).
+  'integration.self_connect',
 ];
 
 const AGENT_MANAGER: Permission[] = [
@@ -133,9 +137,43 @@ export function hasPermission(role: OrgRole | null, permission: Permission): boo
   return permissionsFor(role).includes(permission);
 }
 
-/** OWNER and ADMIN only: starting or ending an outside OAuth authorization. */
+/** OWNER and ADMIN only: starting or ending a shared workspace authorization. */
 export function canAuthorizeConnection(role: OrgRole | null): boolean {
   return role === 'owner' || role === 'admin';
+}
+
+/**
+ * A user-scoped connection (`personal` / `org_member`) needs only the
+ * self-connect permission that every non-viewer member has. A shared
+ * `org_workspace` connection still needs `integration.connect`.
+ */
+export function assertConnectScopeAllowed(role: OrgRole | null, scope: 'personal' | 'org_member' | 'org_workspace'): void {
+  if (scope === 'personal' || scope === 'org_member') {
+    assertPermission(role, 'integration.self_connect');
+    return;
+  }
+  assertPermission(role, 'integration.connect');
+}
+
+/**
+ * Checks a single connection-management action (test, disconnect).
+ * User-scoped connections can only be managed by their owner. Shared
+ * connections need the normal workspace permission.
+ */
+export function assertConnectionManageAllowed(
+  role: OrgRole | null,
+  userId: string,
+  access: { createdBy: string | null; connectionScope: string },
+  sharedPermission: Permission,
+): void {
+  if (access.connectionScope === 'personal' || access.connectionScope === 'org_member') {
+    if (access.createdBy !== userId) {
+      throw ApiError.forbidden('This account belongs to another user.', 'connection_user_mismatch');
+    }
+    assertPermission(role, 'integration.self_connect');
+    return;
+  }
+  assertPermission(role, sharedPermission);
 }
 
 export function assertPermission(role: OrgRole | null, permission: Permission): void {

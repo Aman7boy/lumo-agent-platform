@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -235,6 +236,10 @@ export default function TelegramCenterPage() {
   useEffect(() => {
     if (!selectedId && bots.length) setSelectedId(bots[0]!.id);
   }, [bots, selectedId]);
+
+  useEffect(() => {
+    if (connectOpen) void agentsQuery.refetch();
+  }, [connectOpen]);
 
   const detailQuery = useQuery<{ bot: TelegramBot; policy: AccessPolicy | null; groups: GroupRow[] }>({
     queryKey: ['telegram-bot', selectedId],
@@ -1238,6 +1243,9 @@ export default function TelegramCenterPage() {
       <ConnectBotModal
         open={connectOpen}
         agents={agentsQuery.data?.agents ?? []}
+        agentsLoading={agentsQuery.isLoading}
+        agentsError={agentsQuery.error ? (agentsQuery.error as Error).message : null}
+        onRetryAgents={() => void agentsQuery.refetch()}
         loading={connectMutation.isPending}
         onClose={() => setConnectOpen(false)}
         onSubmit={(body) => connectMutation.mutate(body)}
@@ -2068,16 +2076,23 @@ function ActivityTab({
 function ConnectBotModal({
   open,
   agents,
+  agentsLoading,
+  agentsError,
+  onRetryAgents,
   loading,
   onClose,
   onSubmit,
 }: {
   open: boolean;
   agents: AgentOption[];
+  agentsLoading: boolean;
+  agentsError: string | null;
+  onRetryAgents: () => void;
   loading: boolean;
   onClose: () => void;
   onSubmit: (body: Record<string, unknown>) => void;
 }) {
+  const noAgents = !agentsLoading && !agentsError && agents.length === 0;
   return (
     <Modal open={open} onClose={onClose} title="Connect a Telegram bot" description="Lumo verifies the token, encrypts it and registers a webhook with a secret." size="md">
       <form
@@ -2098,10 +2113,10 @@ function ConnectBotModal({
           <li>2. Copy the bot token.</li>
           <li>3. Paste it here and choose the agent that should answer.</li>
         </ol>
-        <Field label="Agent">
-          <Select name="agentId" required defaultValue="">
+        <Field label="Agent" description="The agent that answers Telegram messages for this bot. Only agents in this workspace are listed.">
+          <Select name="agentId" required defaultValue="" disabled={agentsLoading || Boolean(agentsError) || agents.length === 0}>
             <option value="" disabled>
-              Choose an agent
+              {agentsLoading ? 'Loading agents…' : agentsError ? 'Could not load agents' : agents.length === 0 ? 'No agents available' : 'Choose an agent'}
             </option>
             {agents.map((agent) => (
               <option key={agent.id} value={agent.id}>
@@ -2110,6 +2125,26 @@ function ConnectBotModal({
             ))}
           </Select>
         </Field>
+        {agentsError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-[12px] text-danger" role="alert">
+            <span>Could not load agents: {agentsError}</span>
+            <Button type="button" size="sm" variant="outline" onClick={onRetryAgents}>
+              Retry
+            </Button>
+          </div>
+        ) : null}
+        {noAgents ? (
+          <div className="space-y-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2.5 text-[12px] text-muted" role="status">
+            <p>This workspace has no agents yet. Create an agent first, then come back and connect the bot.</p>
+            <Link
+              to="/app/agents/new"
+              onClick={onClose}
+              className="inline-flex h-8 items-center rounded-lg border border-line bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:border-primary/60"
+            >
+              Create an agent
+            </Link>
+          </div>
+        ) : null}
         <Field label="Bot token" description="Verified with getMe before it is stored. Never shown again.">
           <Input name="botToken" required autoComplete="off" placeholder="123456789:AA…" />
         </Field>
@@ -2125,7 +2160,7 @@ function ConnectBotModal({
           <Button type="button" variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" variant="primary" loading={loading} icon={<Send className="h-4 w-4" />}>
+          <Button type="submit" variant="primary" loading={loading} disabled={agentsLoading || Boolean(agentsError) || agents.length === 0} icon={<Send className="h-4 w-4" />}>
             Connect bot
           </Button>
         </div>

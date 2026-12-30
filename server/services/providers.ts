@@ -169,6 +169,14 @@ export async function updateProvider(
     const provider = existing.rows[0];
     if (!provider) throw ApiError.notFound('Provider not found');
     if (!scope.isSystem && provider.is_system) throw ApiError.forbidden('Platform providers are read-only.', 'system_provider_readonly');
+    if (input.kind !== undefined && !KINDS.includes(input.kind)) {
+      throw ApiError.badRequest('Unsupported provider type');
+    }
+    const nextKind = input.kind ?? provider.kind;
+    const nextBaseUrl = input.baseUrl !== undefined ? input.baseUrl?.trim() || null : provider.base_url;
+    if (nextKind === 'openai_compatible' && !nextBaseUrl) {
+      throw ApiError.badRequest('A base URL is required for OpenAI-compatible providers');
+    }
 
     let apiKeyEnc = provider.api_key_enc;
     let hint: string | null = null;
@@ -185,6 +193,7 @@ export async function updateProvider(
     await q.query(
       `UPDATE ai_providers SET
          name = COALESCE($2, name),
+         kind = COALESCE($10, kind),
          base_url = COALESCE($3, base_url),
          api_key_enc = $4,
          api_key_hint = COALESCE($5, api_key_hint),
@@ -204,6 +213,7 @@ export async function updateProvider(
         input.timeoutMs ?? null,
         input.capabilities ?? null,
         input.isEnabled ?? null,
+        input.kind ?? null,
       ],
     );
     if (input.models) {
@@ -215,6 +225,7 @@ export async function updateProvider(
       action: 'ai_provider.updated',
       resourceType: 'ai_provider',
       resourceId: providerId,
+      metadata: input.kind && input.kind !== provider.kind ? { kind: input.kind, previousKind: provider.kind } : undefined,
     });
     return { ok: true };
   };

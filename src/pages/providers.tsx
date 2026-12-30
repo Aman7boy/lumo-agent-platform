@@ -85,6 +85,15 @@ const KIND_LABEL: Record<string, string> = {
   ollama: 'Ollama (local)',
 };
 
+/** Request format the server uses to call this provider. Editable so a wrong pick can be corrected. */
+const KIND_OPTIONS: { value: keyof typeof KIND_LABEL; label: string }[] = [
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'openai_compatible', label: 'Custom endpoint (OpenAI-compatible API)' },
+  { value: 'anthropic', label: 'Anthropic Messages API' },
+  { value: 'gemini', label: 'Google Gemini API' },
+  { value: 'ollama', label: 'Ollama API' },
+];
+
 interface ProviderTypeChoice {
   id: string;
   label: string;
@@ -118,7 +127,7 @@ export const ProvidersPage = () => {
   const [createOpen, setCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
   const [editing, setEditing] = useState<Provider | null>(null);
-  const [editForm, setEditForm] = useState({ name: '', baseUrl: '', apiKey: '', headers: '', timeoutMs: '60000', isEnabled: true, capabilities: ['chat'] as string[] });
+  const [editForm, setEditForm] = useState({ name: '', kind: 'openai', baseUrl: '', apiKey: '', headers: '', timeoutMs: '60000', isEnabled: true, capabilities: ['chat'] as string[] });
   const [modelDraft, setModelDraft] = useState({ providerId: '', modelId: '', displayName: '' });
   const [expanded, setExpanded] = useState<string | null>(null);
   const [preset, setPreset] = useState<CatalogEntry | null>(null);
@@ -285,6 +294,7 @@ export const ProvidersPage = () => {
     setEditing(provider);
     setEditForm({
       name: provider.name,
+      kind: provider.kind,
       baseUrl: provider.base_url ?? '',
       apiKey: '',
       headers: Object.entries(provider.extra_headers ?? {}).map(([key, value]) => `${key}: ${value}`).join('\n'),
@@ -312,6 +322,7 @@ export const ProvidersPage = () => {
         id: editing.id,
         body: {
           name: editForm.name.trim(),
+          kind: editForm.kind,
           baseUrl: editForm.baseUrl.trim() || undefined,
           apiKey: editForm.apiKey.trim() || undefined,
           extraHeaders,
@@ -827,8 +838,27 @@ export const ProvidersPage = () => {
           <Field label="Display name">
             <Input value={editForm.name} onChange={(event) => setEditForm((current) => ({ ...current, name: event.target.value }))} required minLength={2} maxLength={120} />
           </Field>
-          <Field label="API endpoint" hint="optional" description="Change this only for a proxy or self-hosted gateway.">
-            <Input type="url" value={editForm.baseUrl} onChange={(event) => setEditForm((current) => ({ ...current, baseUrl: event.target.value }))} placeholder={editing?.base_url ?? 'https://…'} />
+          <Field label="Provider kind" description="The API format the server uses to call this provider. Change it if the provider was saved with the wrong type.">
+            <Select value={editForm.kind} onChange={(event) => setEditForm((current) => ({ ...current, kind: event.target.value }))}>
+              {KIND_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field
+            label="API endpoint"
+            hint={editForm.kind === 'openai_compatible' ? 'required' : 'optional'}
+            description="The full base URL of the API, for example https://api.z.ai/api/paas/v4. Change it only for a proxy or self-hosted gateway."
+          >
+            <Input
+              type="url"
+              value={editForm.baseUrl}
+              onChange={(event) => setEditForm((current) => ({ ...current, baseUrl: event.target.value }))}
+              required={editForm.kind === 'openai_compatible'}
+              placeholder={editing?.base_url ?? 'https://…'}
+            />
           </Field>
           <Field label="API key" hint="leave blank to keep" description={editing?.api_key_hint ? `Saved key: ${editing.api_key_hint}` : 'No API key saved yet.'}>
             <Input type="password" autoComplete="off" value={editForm.apiKey} onChange={(event) => setEditForm((current) => ({ ...current, apiKey: event.target.value }))} placeholder="Enter a new key to replace the saved key" />
@@ -902,6 +932,16 @@ interface VoiceProvider {
   last_test_status: string | null;
   last_test_error: string | null;
   created_at: string;
+  voice_count?: number;
+}
+
+interface VoiceModelRow {
+  id: string;
+  voice_id: string;
+  display_name: string | null;
+  language: string | null;
+  gender: string | null;
+  is_default: boolean;
 }
 
 const VOICE_KINDS: Record<string, string> = {
@@ -913,21 +953,60 @@ const VOICE_KINDS: Record<string, string> = {
   custom: 'Custom endpoint',
 };
 
+/** Common voice ids offered as one-click options. Any other id can be typed. */
+const VOICE_SUGGESTIONS: Record<string, { voiceId: string; label: string }[]> = {
+  openai: [
+    { voiceId: 'alloy', label: 'Alloy' },
+    { voiceId: 'nova', label: 'Nova' },
+    { voiceId: 'shimmer', label: 'Shimmer' },
+    { voiceId: 'onyx', label: 'Onyx' },
+  ],
+  elevenlabs: [
+    { voiceId: '21m00Tcm4TlvDq8ikWAM', label: 'Rachel' },
+    { voiceId: 'pNInz6obpgDQGcFmaJgB', label: 'Adam' },
+    { voiceId: 'EXAVITQu4vr4xnSDxMaL', label: 'Sarah' },
+  ],
+  google: [
+    { voiceId: 'en-US-Neural2-A', label: 'English US — Neural2 A' },
+    { voiceId: 'en-US-Neural2-C', label: 'English US — Neural2 C' },
+    { voiceId: 'en-GB-Neural2-A', label: 'English UK — Neural2 A' },
+  ],
+  deepgram: [
+    { voiceId: 'aura-asteria-en', label: 'Asteria' },
+    { voiceId: 'aura-orion-en', label: 'Orion' },
+  ],
+  cartesia: [
+    { voiceId: 'a0e99841-438c-4a64-b679-ae501e7d6091', label: 'Barbershop Man' },
+    { voiceId: 'f786b574-daa5-4673-aa0c-cbe3e8534c02', label: 'Friendly Reading Woman' },
+  ],
+  custom: [],
+};
+
 export const VoicePage = () => {
   const { can } = useAuth();
   const queryClient = useQueryClient();
   const { push } = useToast();
   const [createOpen, setCreateOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<VoiceProvider | null>(null);
+  const [voicesTarget, setVoicesTarget] = useState<VoiceProvider | null>(null);
   const [pendingDelete, setPendingDelete] = useState<VoiceProvider | null>(null);
+  const [pendingDeleteVoice, setPendingDeleteVoice] = useState<VoiceModelRow | null>(null);
+  const [voiceForm, setVoiceForm] = useState({ voiceId: '', displayName: '', language: 'en' });
 
   const { data, isLoading } = useQuery<{ providers: VoiceProvider[] }>({
     queryKey: ['voice-providers'],
     queryFn: () => api('/voice/providers'),
   });
+  const voicesQuery = useQuery<{ voices: VoiceModelRow[] }>({
+    queryKey: ['voice-models', voicesTarget?.id],
+    queryFn: () => api(`/voice/providers/${voicesTarget!.id}/voices`),
+    enabled: Boolean(voicesTarget),
+  });
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['voice-providers'] });
     void queryClient.invalidateQueries({ queryKey: ['voice-options'] });
+    void queryClient.invalidateQueries({ queryKey: ['voice-models'] });
   };
 
   const testMutation = useMutation({
@@ -952,24 +1031,65 @@ export const VoicePage = () => {
     onError: (err) => push({ tone: 'error', title: 'Delete failed', description: (err as Error).message }),
   });
 
+  const updateMutation = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: Record<string, unknown> }) =>
+      api(`/voice/providers/${id}`, { method: 'PATCH', body }),
+    onSuccess: () => {
+      setEditTarget(null);
+      invalidate();
+      push({ tone: 'success', title: 'Voice provider updated' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not update voice provider', description: (err as Error).message }),
+  });
+
+  const addVoiceMutation = useMutation({
+    mutationFn: ({ providerId, body }: { providerId: string; body: Record<string, unknown> }) =>
+      api(`/voice/providers/${providerId}/voices`, { method: 'POST', body }),
+    onSuccess: () => {
+      setVoiceForm({ voiceId: '', displayName: '', language: 'en' });
+      invalidate();
+      push({ tone: 'success', title: 'Voice added', description: 'This voice is now available in the agent builder.' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not add voice', description: (err as Error).message }),
+  });
+
+  const deleteVoiceMutation = useMutation({
+    mutationFn: ({ providerId, modelId }: { providerId: string; modelId: string }) =>
+      api(`/voice/providers/${providerId}/voices/${modelId}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      setPendingDeleteVoice(null);
+      invalidate();
+      push({ tone: 'success', title: 'Voice removed' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not remove voice', description: (err as Error).message }),
+  });
+
   const providers = data?.providers ?? [];
+  const voices = voicesQuery.data?.voices ?? [];
+  const suggestions = VOICE_SUGGESTIONS[voicesTarget?.kind ?? ''] ?? [];
 
   const createProvider = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const name = String(form.get('name') ?? '').trim();
+    const kind = String(form.get('kind') ?? 'elevenlabs');
     try {
-      await api('/voice/providers', {
+      const created = await api<{ id: string }>('/voice/providers', {
         method: 'POST',
         body: {
-          name: String(form.get('name') ?? '').trim(),
-          kind: String(form.get('kind') ?? 'elevenlabs'),
+          name,
+          kind,
           baseUrl: String(form.get('baseUrl') ?? '').trim() || null,
           apiKey: String(form.get('apiKey') ?? '').trim() || null,
         },
       });
       setCreateOpen(false);
       invalidate();
-      push({ tone: 'success', title: 'Voice provider added' });
+      push({ tone: 'success', title: 'Voice provider added', description: 'Add at least one voice id so the provider can be tested and used by agents.' });
+      if (created?.id) {
+        setVoiceForm({ voiceId: '', displayName: '', language: 'en' });
+        setVoicesTarget({ id: created.id, name, kind, base_url: null, api_key_hint: null, is_enabled: true, last_test_status: null, last_test_error: null, created_at: new Date().toISOString() });
+      }
     } catch (err) {
       push({ tone: 'error', title: 'Could not add voice provider', description: (err as Error).message });
     }
@@ -1022,9 +1142,23 @@ export const VoicePage = () => {
                   </p>
                 ) : null}
                 {can('voice.write') ? (
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon={<Mic className="h-3.5 w-3.5" />}
+                      onClick={() => {
+                        setVoiceForm({ voiceId: '', displayName: '', language: 'en' });
+                        setVoicesTarget(provider);
+                      }}
+                    >
+                      Voices ({provider.voice_count ?? 0})
+                    </Button>
                     <Button size="sm" variant="outline" icon={<Check className="h-3.5 w-3.5" />} onClick={() => testMutation.mutate(provider.id)}>
                       Test
+                    </Button>
+                    <Button size="sm" variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => setEditTarget(provider)}>
+                      Edit
                     </Button>
                     <Button size="sm" variant="ghost" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => setPendingDelete(provider)}>
                       Remove
@@ -1037,7 +1171,7 @@ export const VoicePage = () => {
         </div>
       )}
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Add voice provider">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Add voice provider" size="lg">
         <form onSubmit={createProvider} className="space-y-4">
           <Field label="Display name">
             <Input name="name" required placeholder="ElevenLabs production" />
@@ -1051,12 +1185,15 @@ export const VoicePage = () => {
               ))}
             </Select>
           </Field>
-          <Field label="API endpoint" hint="optional">
+          <Field label="API endpoint" hint="optional" description="Leave empty to use the provider default URL.">
             <Input name="baseUrl" type="url" placeholder="https://api.elevenlabs.io" />
           </Field>
           <Field label="API key">
             <Input name="apiKey" type="password" autoComplete="off" />
           </Field>
+          <p className="rounded-lg border border-line bg-elevated/40 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+            After saving you choose a voice id from common options or type any voice id from your provider. Without a voice id a provider cannot be tested.
+          </p>
           <div className="flex justify-end gap-2 border-t border-line pt-3">
             <Button type="button" variant="ghost" onClick={() => setCreateOpen(false)}>
               Cancel
@@ -1067,6 +1204,176 @@ export const VoicePage = () => {
           </div>
         </form>
       </Modal>
+
+      <Modal
+        open={Boolean(voicesTarget)}
+        onClose={() => setVoicesTarget(null)}
+        title={`Voices — ${voicesTarget?.name ?? ''}`}
+        description="Add one or more voice ids from your provider. The agent builder lists these voices for this provider."
+        size="lg"
+      >
+        <div className="space-y-4">
+          {voicesQuery.isLoading ? (
+            <LoadingBlock lines={2} />
+          ) : voices.length === 0 ? (
+            <p className="rounded-lg border border-line bg-elevated/40 px-3 py-2 text-[12px] text-muted">
+              No voices yet. Choose a common voice below or type the exact voice id from your provider.
+            </p>
+          ) : (
+            <ul className="divide-y divide-line/60 rounded-lg border border-line">
+              {voices.map((voice) => (
+                <li key={voice.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[12.5px] font-medium text-fg">{voice.display_name ?? voice.voice_id}</p>
+                    <p className="truncate font-mono text-[10.5px] text-muted">
+                      {voice.voice_id}
+                      {voice.language ? ` · ${voice.language}` : ''}
+                    </p>
+                  </div>
+                  {can('voice.write') ? (
+                    <Button size="sm" variant="ghost" icon={<Trash2 className="h-3 w-3" />} onClick={() => setPendingDeleteVoice(voice)}>
+                      Remove
+                    </Button>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+          {can('voice.write') ? (
+            <form
+              className="space-y-3 rounded-lg border border-line p-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!voicesTarget) return;
+                addVoiceMutation.mutate({
+                  providerId: voicesTarget.id,
+                  body: {
+                    voiceId: voiceForm.voiceId.trim(),
+                    displayName: voiceForm.displayName.trim() || undefined,
+                    language: voiceForm.language.trim() || undefined,
+                  },
+                });
+              }}
+            >
+              <p className="text-[12.5px] font-medium text-fg">Add a voice</p>
+              {suggestions.length ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11.5px] text-muted">Common {VOICE_KINDS[voicesTarget?.kind ?? ''] ?? ''} voices</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {suggestions.map((option) => (
+                      <button
+                        key={option.voiceId}
+                        type="button"
+                        onClick={() => setVoiceForm((current) => ({ ...current, voiceId: option.voiceId, displayName: option.label }))}
+                        className={cn(
+                          'rounded-full border px-3 py-1.5 text-[12px] transition-colors',
+                          voiceForm.voiceId === option.voiceId ? 'border-primary bg-primary text-on-primary' : 'border-line bg-surface text-muted hover:text-fg',
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Field label="Voice ID" description="Exact voice id accepted by the provider.">
+                  <Input
+                    value={voiceForm.voiceId}
+                    onChange={(event) => setVoiceForm((current) => ({ ...current, voiceId: event.target.value }))}
+                    placeholder="alloy, 21m00Tcm…, en-US-Neural2-A"
+                    required
+                    autoComplete="off"
+                  />
+                </Field>
+                <Field label="Display name">
+                  <Input
+                    value={voiceForm.displayName}
+                    onChange={(event) => setVoiceForm((current) => ({ ...current, displayName: event.target.value }))}
+                    placeholder="Alloy"
+                  />
+                </Field>
+                <Field label="Language">
+                  <Input
+                    value={voiceForm.language}
+                    onChange={(event) => setVoiceForm((current) => ({ ...current, language: event.target.value }))}
+                    placeholder="en"
+                  />
+                </Field>
+              </div>
+              <Button type="submit" variant="primary" loading={addVoiceMutation.isPending} disabled={!voiceForm.voiceId.trim()}>
+                Add voice
+              </Button>
+            </form>
+          ) : null}
+        </div>
+      </Modal>
+
+      <Modal open={Boolean(editTarget)} onClose={() => setEditTarget(null)} title={`Edit ${editTarget?.name ?? 'voice provider'}`} size="lg">
+        {editTarget ? (
+          <form
+            className="space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const form = new FormData(event.currentTarget);
+              const body: Record<string, unknown> = {
+                name: String(form.get('name') ?? '').trim(),
+                kind: String(form.get('kind') ?? editTarget.kind),
+                baseUrl: String(form.get('baseUrl') ?? '').trim() || null,
+                isEnabled: form.get('isEnabled') === 'on',
+              };
+              const apiKey = String(form.get('apiKey') ?? '').trim();
+              if (apiKey) body.apiKey = apiKey;
+              updateMutation.mutate({ id: editTarget.id, body });
+            }}
+          >
+            <Field label="Display name">
+              <Input name="name" defaultValue={editTarget.name} required minLength={2} />
+            </Field>
+            <Field label="Provider type" description="Change the API format for this provider. Leave the API endpoint empty to use the default URL for the new type.">
+              <Select name="kind" defaultValue={editTarget.kind}>
+                {Object.entries(VOICE_KINDS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="API endpoint" hint="optional" description="Leave empty to use the default endpoint for the chosen provider type.">
+              <Input name="baseUrl" type="url" defaultValue={editTarget.base_url ?? ''} placeholder="https://api.elevenlabs.io" />
+            </Field>
+            <Field label="API key" hint={editTarget.api_key_hint ? 'leave blank to keep' : 'optional'}>
+              <Input name="apiKey" type="password" autoComplete="new-password" placeholder={editTarget.api_key_hint ? `Saved (${editTarget.api_key_hint}) — leave blank to keep` : 'Enter a new API key'} />
+            </Field>
+            <label className="flex items-center gap-2 text-[12.5px] text-fg">
+              <input type="checkbox" name="isEnabled" defaultChecked={editTarget.is_enabled} className="h-4 w-4" />
+              Provider enabled
+            </label>
+            <div className="flex justify-end gap-2 border-t border-line pt-3">
+              <Button type="button" variant="ghost" onClick={() => setEditTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" loading={updateMutation.isPending}>
+                Save provider
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteVoice)}
+        onClose={() => setPendingDeleteVoice(null)}
+        onConfirm={() =>
+          pendingDeleteVoice && voicesTarget
+            ? deleteVoiceMutation.mutate({ providerId: voicesTarget.id, modelId: pendingDeleteVoice.id })
+            : undefined
+        }
+        loading={deleteVoiceMutation.isPending}
+        title="Remove this voice?"
+        description="Agents configured with this voice must pick another one."
+        confirmLabel="Remove voice"
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}
@@ -1085,7 +1392,7 @@ export const VoicePage = () => {
             Configure multiple STT and TTS providers with your own credentials, models, voices, endpoints and parameters. Add custom providers without a code change. The default active, tested STT provider is used for voice transcription; the default TTS provider is used when an agent has no legacy voice selected.
           </p>
         </div>
-        <ConfigurationManager scope="tenant" initialCategory="stt" categoriesFilter={['stt', 'tts', 'voice_processing', 'audio_processing']} />
+        <ConfigurationManager scope="tenant" initialCategory="tts" categoriesFilter={['stt', 'tts', 'voice_processing', 'audio_processing']} />
       </div>
     </div>
   );

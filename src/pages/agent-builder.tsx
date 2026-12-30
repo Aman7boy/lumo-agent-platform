@@ -89,6 +89,7 @@ interface Tool {
   kind: string;
   requiresApproval: boolean;
   isSystem: boolean;
+  isEnabled?: boolean;
   integrationId?: string | null;
   config?: {
     provider?: string;
@@ -424,11 +425,16 @@ export default function AgentBuilderPage() {
     queryFn: () => api('/integrations/connections'),
   });
   const [builderConnectionId, setBuilderConnectionId] = useState<string>('');
+  const builderConnections = connectionsQuery.data?.connections ?? [];
+  const builderConnection = builderConnections.find((connection) => connection.id === builderConnectionId) ?? null;
+  const builderIsComposio = builderConnection?.provider === 'composio';
   const [builderActionSelection, setBuilderActionSelection] = useState<Record<string, boolean | null>>({});
   const builderActionsQuery = useQuery<{ actions: BuilderToolkitAction[] }>({
     queryKey: ['builder-composio-actions', builderConnectionId],
     queryFn: () => api(`/integrations/connections/${builderConnectionId}/actions`),
-    enabled: Boolean(builderConnectionId),
+    // Native connections expose their tools in the Tools list below. Only
+    // Composio connections have per-action selection and saving.
+    enabled: Boolean(builderConnectionId) && builderIsComposio,
   });
   useEffect(() => {
     if (builderActionsQuery.data) {
@@ -455,6 +461,20 @@ export default function AgentBuilderPage() {
       await toolsQuery.refetch();
     },
     onError: (error) => push({ tone: 'error', title: 'Could not save Tools & Integrations', description: (error as Error).message }),
+  });
+
+  const agentPreferredMutation = useMutation({
+    mutationFn: (payload: { integrationId: string; credentialId: string }) =>
+      api(`/integrations/agents/${agentId}/preferred-account`, { method: 'PUT', body: payload }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['agent', agentId] });
+      push({
+        tone: 'success',
+        title: 'Agent account selected',
+        description: 'This agent will use this account for the integration. Its own permissions and approvals still apply.',
+      });
+    },
+    onError: (error) => push({ tone: 'error', title: 'Could not select the account', description: (error as Error).message }),
   });
   const knowledgeQuery = useQuery<{ sources: KnowledgeSource[] }>({
     queryKey: ['knowledge'],
@@ -958,8 +978,52 @@ export default function AgentBuilderPage() {
                             ))}
                           </Select>
                         </Field>
+                        {agentId && builderConnection && builderConnection.status === 'connected' && can('agent.integration_permissions') ? (
+                          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/30 px-3 py-2">
+                            <p className="text-[11.5px] text-muted">
+                              Use this account when this agent calls {builderConnection.integrationName}.
+                            </p>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              loading={agentPreferredMutation.isPending}
+                              onClick={() =>
+                                agentPreferredMutation.mutate({
+                                  integrationId: builderConnection.integrationId,
+                                  credentialId: builderConnection.id,
+                                })
+                              }
+                            >
+                              Use this account for this agent
+                            </Button>
+                          </div>
+                        ) : null}
                         {builderConnectionId ? (
-                          builderActionsQuery.isLoading ? (
+                          builderConnection && !builderIsComposio ? (
+                            <div className="space-y-2 rounded-lg border border-line bg-elevated/30 p-3">
+                              <p className="text-[12px] leading-relaxed text-muted">
+                                This is a native connection. Lumo reads its tools from the Tools list below — there is no separate action list to save here.
+                                Attach the tools this agent may use, then click Save changes at the top.
+                              </p>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  const ready = tools.filter((tool) => tool.integrationId === builderConnection.integrationId && tool.isEnabled !== false);
+                                  const already = new Set(draft.tools.map((item) => item.toolId));
+                                  const additions = ready.filter((tool) => !already.has(tool.id)).map((tool) => ({ toolId: tool.id, requiresApproval: null as boolean | null }));
+                                  if (!additions.length) {
+                                    push({ tone: 'info', title: 'All tools are already attached', description: ready.length ? `${ready.length} tools from ${builderConnection.integrationName} are attached.` : 'No enabled tools exist for this connection yet.' });
+                                    return;
+                                  }
+                                  update('tools', [...draft.tools, ...additions]);
+                                  push({ tone: 'success', title: 'Tools attached', description: `${additions.length} tool(s) added to the draft. Click Save changes at the top to keep them.` });
+                                }}
+                              >
+                                Attach all {builderConnection.integrationName} tools ({tools.filter((tool) => tool.integrationId === builderConnection.integrationId && tool.isEnabled !== false).length})
+                              </Button>
+                            </div>
+                          ) : builderActionsQuery.isLoading ? (
                             <LoadingBlock lines={4} />
                           ) : builderActionsQuery.error ? (
                             <p className="text-[12px] text-danger">{(builderActionsQuery.error as Error).message}</p>
