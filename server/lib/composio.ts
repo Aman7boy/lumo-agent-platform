@@ -52,12 +52,15 @@ function describeError(status: number, body: ComposioErrorBody, text: string): s
 }
 
 /** Permission failures need an actionable message, not a bare 403. */
-function permissionHint(status: number, slug: string | undefined): string | null {
+function permissionHint(status: number, slug: string | undefined, suggestedFix?: string | null): string | null {
   if (status !== 401 && status !== 403) return null;
-  if (slug && /insufficientpermission|permission/i.test(slug)) {
-    return 'The configured Composio API key does not have permission for this operation. Use a project key with connected-accounts write permission (Composio dashboard → API Keys), then retry.';
-  }
   if (status === 401) return 'The configured Composio API key was rejected. Check the key in Platform Owner Console → System Settings → Integrations → Composio.';
+  if (suggestedFix) {
+    return `${suggestedFix} Update the key in Platform Owner Console → System Settings → Integrations → Composio, then retry.`;
+  }
+  if (slug && /insufficientpermission|permission/i.test(slug)) {
+    return 'The configured Composio API key does not have permission for this operation. Use a project key with write permission for auth configs, connected accounts, and webhooks (Composio dashboard → API Keys), then retry.';
+  }
   return 'The configured Composio API key lacks permission for this operation. Grant the required endpoint permission to the project key in the Composio dashboard.';
 }
 
@@ -98,7 +101,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     if (!response.ok) {
       const slug = (body as ComposioErrorBody | null)?.error?.slug;
       const message = describeError(response.status, (body ?? {}) as ComposioErrorBody, text);
-      const hint = permissionHint(response.status, slug);
+      const hint = permissionHint(response.status, slug, (body as ComposioErrorBody | null)?.error?.suggested_fix);
       logger.warn('composio request failed', { path, status: response.status, slug: slug ?? null, message, body: text.slice(0, 1000) });
       throw ApiError.upstream(hint ? `${message} ${hint}` : message, { upstreamStatus: response.status, upstreamSlug: slug ?? null });
     }
@@ -246,10 +249,11 @@ async function authConfigsForToolkit(toolkitSlug: string): Promise<ComposioAuthC
 
 export async function findAuthConfig(toolkitSlug: string): Promise<ComposioAuthConfig | null> {
   const items = await authConfigsForToolkit(toolkitSlug);
-  // Prefer a Composio-managed OAuth config, then any OAuth config, then any enabled config.
+  // Prefer a Composio-managed OAuth config (including CIMD/DCR MCP OAuth),
+  // then any OAuth config, then any enabled config.
   const chosen =
-    items.find((item) => item.isComposioManaged && item.scheme.toUpperCase().startsWith('OAUTH')) ??
-    items.find((item) => item.scheme.toUpperCase().startsWith('OAUTH')) ??
+    items.find((item) => item.isComposioManaged && item.scheme.toUpperCase().includes('OAUTH')) ??
+    items.find((item) => item.scheme.toUpperCase().includes('OAUTH')) ??
     items[0];
   return chosen ?? null;
 }
@@ -530,14 +534,40 @@ export async function probeComposioAccess(overrides: { apiKey?: string; baseUrl?
         return {
           ok: false,
           message:
-            'The Composio API key is read-only. It can list toolkits but cannot create connections. Replace it with a project key that has connected-accounts write permission (Composio dashboard → API Keys).',
+            'The Composio API key is read-only for connected accounts. It cannot create connections. Replace it with a project key that has connected-accounts write permission (Composio dashboard → API Keys).',
+          status: 403,
+        };
+      }
+      // Any other status (404/400) means the key passed the permission check.
+    }
+    // Creating OAuth and MCP logins needs auth_configs write access. A key
+    // without it can still list toolkits and read auth configs, so check it
+    // with an invalid toolkit slug that cannot create anything.
+    try {
+      await request<any>('/auth_configs', {
+        method: 'POST',
+        apiKey,
+        baseUrl: overrides.baseUrl,
+        body: {
+          toolkit: { slug: '__lumo_permission_probe__' },
+          auth_config: { type: 'use_custom_auth', name: 'Lumo permission probe', authScheme: 'API_KEY' },
+        },
+      });
+    } catch (error) {
+      const details = (error as ApiError).details as { upstreamStatus?: number } | undefined;
+      const status = details?.upstreamStatus ?? (error as ApiError).status ?? 502;
+      if (status === 403) {
+        return {
+          ok: false,
+          message:
+            'The Composio API key is read-only for auth configs. It cannot set up OAuth or MCP logins for apps. Replace it with a project key that has auth_configs write permission (or full access) in the Composio dashboard.',
           status: 403,
         };
       }
       // Any other status (404/400) means the key passed the permission check.
     }
   }
-  return { ok: true, message: 'Composio API key accepted; toolkit listing and connection creation are allowed.', status: 200 };
+  return { ok: true, message: 'Composio API key accepted; toolkit listing, login setup, and connection creation are allowed.', status: 200 };
 }
 
 export interface ComposioExecuteResult {

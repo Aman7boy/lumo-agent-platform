@@ -117,6 +117,21 @@ const mockComposio = http.createServer((req, res) => {
             auth_schemes: [{ scheme: 'S2S_OAUTH2' }],
             meta: { name: 'Amelia', description: 'Booking service', logo: 'https://example.test/amelia.png', categories: [{ name: 'Business' }], tools_count: 2 },
           },
+          {
+            slug: 'mcpx',
+            auth_schemes: [{ scheme: 'DCR_OAUTH' }],
+            meta: { name: 'MCP X', description: 'MCP app', logo: 'https://example.test/mcp.png', categories: [{ name: 'Automation' }], tools_count: 2 },
+          },
+          {
+            slug: 'cimdapp',
+            auth_schemes: [{ scheme: 'CIMD_OAUTH' }],
+            meta: { name: 'CIMD App', description: 'MCP app with managed login', logo: 'https://example.test/cimd.png', categories: [{ name: 'Automation' }], tools_count: 2 },
+          },
+          {
+            slug: 'keyapp',
+            auth_schemes: [{ scheme: 'API_KEY' }],
+            meta: { name: 'Key App', description: 'API key app', logo: 'https://example.test/key.png', categories: [{ name: 'Automation' }], tools_count: 2 },
+          },
         ],
         next_cursor: null,
       });
@@ -142,6 +157,24 @@ const mockComposio = http.createServer((req, res) => {
           meta: { name: 'Amelia' },
           composio_managed_auth_schemes: [],
           auth_config_details: [{ mode: 'S2S_OAUTH2', fields: { auth_config_creation: { required: [] }, connected_account_initiation: { required: [{ name: 'full' }, { name: 'client_id' }, { name: 'client_secret' }] } } }],
+        },
+        mcpx: {
+          slug: 'mcpx',
+          meta: { name: 'MCP X' },
+          composio_managed_auth_schemes: [],
+          auth_config_details: [{ mode: 'DCR_OAUTH', fields: { auth_config_creation: { required: [] }, connected_account_initiation: { required: [] } } }],
+        },
+        cimdapp: {
+          slug: 'cimdapp',
+          meta: { name: 'CIMD App' },
+          composio_managed_auth_schemes: ['CIMD_OAUTH'],
+          auth_config_details: [{ mode: 'CIMD_OAUTH', fields: { auth_config_creation: { required: [] }, connected_account_initiation: { required: [] } } }],
+        },
+        keyapp: {
+          slug: 'keyapp',
+          meta: { name: 'Key App' },
+          composio_managed_auth_schemes: [],
+          auth_config_details: [{ mode: 'API_KEY', fields: { auth_config_creation: { required: [] }, connected_account_initiation: { required: [{ name: 'generic_api_key' }] } } }],
         },
       };
       if (!details[slug]) {
@@ -378,6 +411,15 @@ async function main() {
     const bad = await api('POST', '/api/admin/composio-settings/test', { apiKey: 'wrong-key' }, { session: owner });
     check('wrong key fails verification honestly', bad.status === 502 && !String(bad.data?.message ?? '').includes('wrong-key'), bad.data);
 
+    const manualSecret = await api(
+      'PATCH',
+      '/api/admin/composio-settings',
+      { webhookSecret: 'manual-webhook-signing-secret-123' },
+      { session: owner },
+    );
+    check('webhook signing secret can be saved without the API key', manualSecret.status === 200 && manualSecret.data.webhook.secretConfigured === true, manualSecret.data);
+    check('response never echoes the raw webhook secret', manualSecret.status === 200 && !manualSecret.text.includes('manual-webhook-signing-secret-123'), manualSecret.text.slice(0, 200));
+
     const saved = await api(
       'PATCH',
       '/api/admin/composio-settings',
@@ -446,6 +488,9 @@ async function main() {
       body: payload,
     });
     check('stale webhook timestamp is rejected', stale.status === 401, stale.status);
+
+    const clearedSecret = await api('PATCH', '/api/admin/composio-settings', { clearWebhookSecret: true }, { session: owner });
+    check('webhook signing secret can be cleared', clearedSecret.status === 200 && clearedSecret.data.webhook.secretConfigured === false, clearedSecret.data);
   }
 
   section('Toolkit discovery');
@@ -468,6 +513,18 @@ async function main() {
     const ameliaMessage = String(ameliaStart.data?.error?.message ?? ameliaStart.data?.message ?? '');
     check('server-to-server OAuth app opens the hosted sign-in form instead of failing', ameliaStart.status === 200 && Boolean(ameliaStart.data.redirectUrl), ameliaStart.data ?? ameliaMessage);
     check('custom S2S_OAUTH2 auth config was created for the app', mockAuthConfigs.some((item) => item.toolkit?.slug === 'amelia' && item.auth_scheme === 'S2S_OAUTH2' && item.is_composio_managed === false));
+
+    const mcpStart = await api('POST', '/api/integrations/composio/mcpx/start', { connectionScope: 'org_workspace' }, { session: alice });
+    check('MCP app with DCR_OAUTH opens the hosted login', mcpStart.status === 200 && Boolean(mcpStart.data.redirectUrl), mcpStart.data);
+    check('custom DCR_OAUTH auth config was created for the MCP app', mockAuthConfigs.some((item) => item.toolkit?.slug === 'mcpx' && item.auth_scheme === 'DCR_OAUTH' && item.is_composio_managed === false));
+
+    const cimdStart = await api('POST', '/api/integrations/composio/cimdapp/start', { connectionScope: 'org_workspace' }, { session: alice });
+    check('MCP app with managed CIMD_OAUTH opens the hosted login', cimdStart.status === 200 && Boolean(cimdStart.data.redirectUrl), cimdStart.data);
+    check('managed auth config was created for the CIMD_OAUTH app', mockAuthConfigs.some((item) => item.toolkit?.slug === 'cimdapp' && item.is_composio_managed === true));
+
+    const keyStart = await api('POST', '/api/integrations/composio/keyapp/start', { connectionScope: 'org_workspace' }, { session: alice });
+    check('API key app opens the hosted login without prior dashboard setup', keyStart.status === 200 && Boolean(keyStart.data.redirectUrl), keyStart.data);
+    check('custom API_KEY auth config was created', mockAuthConfigs.some((item) => item.toolkit?.slug === 'keyapp' && item.auth_scheme === 'API_KEY' && item.is_composio_managed === false));
 
     const catalogAfterSetup = await api('GET', '/api/integrations', undefined, { session: alice });
     const airtableAfter = (catalogAfterSetup.data?.integrations ?? []).find((row: any) => row.id === 'composio_airtable');

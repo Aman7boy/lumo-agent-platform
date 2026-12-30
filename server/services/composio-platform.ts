@@ -94,6 +94,8 @@ export interface SaveComposioPlatformInput {
   baseUrl?: string | null;
   clearApiKey?: boolean;
   webhookUrl?: string | null;
+  webhookSecret?: string | null;
+  clearWebhookSecret?: boolean;
   enableWebhooks?: boolean;
 }
 
@@ -105,6 +107,11 @@ export async function saveComposioPlatformSettings(actorUserId: string, ip: stri
     await saveComposioSettings({ apiKey: input.apiKey.trim(), baseUrl: input.baseUrl ?? undefined }, actorUserId);
   } else if (input.baseUrl && input.baseUrl.trim()) {
     await saveComposioSettings({ baseUrl: input.baseUrl.trim() }, actorUserId);
+  }
+  if (input.webhookSecret !== undefined && input.webhookSecret !== null && input.webhookSecret.trim()) {
+    await saveComposioSettings({ webhookSecret: input.webhookSecret.trim() }, actorUserId);
+  } else if (input.clearWebhookSecret) {
+    await saveComposioSettings({ clearWebhookSecret: true }, actorUserId);
   }
   if (input.webhookUrl !== undefined && input.webhookUrl !== null) {
     await saveComposioSettings({ webhookUrl: input.webhookUrl.trim() || null }, actorUserId);
@@ -146,6 +153,7 @@ export async function saveComposioPlatformSettings(actorUserId: string, ip: stri
       metadata: {
         baseUrl: after.baseUrl,
         hasApiKey: Boolean(after.apiKey),
+        hasWebhookSecret: Boolean(after.webhookSecret),
         webhookEnabled: Boolean(input.enableWebhooks),
         verification: probe.ok ? 'ok' : probe.message,
       },

@@ -98,13 +98,14 @@ export default function AdminIntegrationsPage() {
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('https://backend.composio.dev/api/v3.1');
   const [webhookUrlDraft, setWebhookUrlDraft] = useState('');
+  const [webhookSecretDraft, setWebhookSecretDraft] = useState('');
   const [enableWebhooks, setEnableWebhooks] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
 
   useEffect(() => {
     if (composioQuery.data) {
       setBaseUrlDraft(composioQuery.data.baseUrl);
-      setWebhookUrlDraft(composioQuery.data.webhook.url ?? '');
+      setWebhookUrlDraft(composioQuery.data.webhook.url ?? `${window.location.origin}/api/integrations/composio/webhook`);
     }
   }, [composioQuery.data]);
 
@@ -131,12 +132,14 @@ export default function AdminIntegrationsPage() {
           apiKey: apiKeyDraft.trim() || undefined,
           baseUrl: baseUrlDraft.trim() || undefined,
           webhookUrl: webhookUrlDraft.trim() || undefined,
+          webhookSecret: webhookSecretDraft.trim() || undefined,
           enableWebhooks,
         },
       }),
     onSuccess: (result) => {
       invalidateComposio();
       setApiKeyDraft('');
+      setWebhookSecretDraft('');
       push({
         tone: result.verified ? 'success' : 'error',
         title: result.verified ? 'Composio settings saved and verified' : 'Settings saved, but Composio did not verify',
@@ -153,6 +156,15 @@ export default function AdminIntegrationsPage() {
       push({ tone: 'success', title: 'Composio key cleared' });
     },
     onError: (err) => push({ tone: 'error', title: 'Could not clear the Composio key', description: (err as Error).message }),
+  });
+
+  const clearComposioWebhookSecret = useMutation({
+    mutationFn: async () => api('/admin/composio-settings', { method: 'PATCH', body: { clearWebhookSecret: true } }),
+    onSuccess: () => {
+      invalidateComposio();
+      push({ tone: 'success', title: 'Webhook secret cleared' });
+    },
+    onError: (err) => push({ tone: 'error', title: 'Could not clear the webhook secret', description: (err as Error).message }),
   });
 
   const toggle = useMutation({
@@ -241,8 +253,22 @@ export default function AdminIntegrationsPage() {
                 <Field label="API base URL" htmlFor="composio-base-url">
                   <Input id="composio-base-url" value={baseUrlDraft} onChange={(event) => setBaseUrlDraft(event.target.value)} placeholder="https://backend.composio.dev/api/v3.1" />
                 </Field>
-                <Field label="Webhook URL" htmlFor="composio-webhook-url">
+                <Field label="Webhook URL" htmlFor="composio-webhook-url" hint="Composio sends connection events to this address.">
                   <Input id="composio-webhook-url" value={webhookUrlDraft} onChange={(event) => setWebhookUrlDraft(event.target.value)} placeholder="https://your-domain.example/api/integrations/composio/webhook" />
+                </Field>
+                <Field
+                  label="Webhook signing secret"
+                  htmlFor="composio-webhook-secret"
+                  hint="From the Composio dashboard → Webhooks. Leave blank to keep the saved secret."
+                >
+                  <Input
+                    id="composio-webhook-secret"
+                    type="password"
+                    autoComplete="off"
+                    value={webhookSecretDraft}
+                    onChange={(event) => setWebhookSecretDraft(event.target.value)}
+                    placeholder={composio.webhook.secretConfigured ? 'Saved secret — leave blank to keep it' : 'Paste the signing secret'}
+                  />
                 </Field>
                 <div className="flex items-end gap-2 pb-1">
                   <Switch checked={enableWebhooks} onChange={setEnableWebhooks} label={<span className="text-[12px]">Create or update the Composio webhook subscription on save</span>} />
@@ -274,6 +300,11 @@ export default function AdminIntegrationsPage() {
                 {composio.configured ? (
                   <Button size="sm" variant="ghost" onClick={() => clearComposio.mutate()} disabled={clearComposio.isPending}>
                     Clear saved key
+                  </Button>
+                ) : null}
+                {composio.webhook.secretConfigured ? (
+                  <Button size="sm" variant="ghost" onClick={() => clearComposioWebhookSecret.mutate()} disabled={clearComposioWebhookSecret.isPending}>
+                    Clear webhook secret
                   </Button>
                 ) : null}
                 <Button size="sm" variant="ghost" onClick={() => void composioQuery.refetch()} disabled={composioQuery.isFetching}>

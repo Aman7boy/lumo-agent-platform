@@ -451,6 +451,8 @@ adminRouter.patch(
         clearApiKey: z.boolean().optional(),
         baseUrl: z.string().url().max(500).nullable().optional(),
         webhookUrl: z.string().url().max(1000).nullable().optional(),
+        webhookSecret: z.string().trim().max(500).nullable().optional(),
+        clearWebhookSecret: z.boolean().optional(),
         enableWebhooks: z.boolean().optional(),
       })
       .parse(req.body ?? {});

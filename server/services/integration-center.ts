@@ -891,8 +891,9 @@ export async function beginComposioConnect(input: BeginComposioConnectInput) {
     // duplicate auth config for the same toolkit.
     authConfig = await findAuthConfig(toolkitSlug).catch(() => null);
     if (!authConfig) {
-      // OAuth2 apps with a Composio-managed login need no setup in the dashboard.
-      const managedOAuth = Boolean(toolkit?.managedSchemes.some((scheme) => scheme.toUpperCase().startsWith('OAUTH')));
+      // Apps with a Composio-managed login (OAUTH2, OAUTH1, CIMD_OAUTH) need no
+      // setup in the dashboard.
+      const managedOAuth = Boolean(toolkit?.managedSchemes.some((scheme) => scheme.toUpperCase().includes('OAUTH')));
       if (managedOAuth) {
         try {
           authConfig = await createManagedAuthConfig(toolkitSlug, displayName);
@@ -903,12 +904,15 @@ export async function beginComposioConnect(input: BeginComposioConnectInput) {
           );
         }
       } else {
-        // OAuth apps with no managed login and no required setup fields (for
-        // example S2S_OAUTH2) can use a custom auth config. Composio then asks
-        // the user for the sign-in details on its hosted Connect Link page.
-        const customScheme = toolkit?.schemeDetails.find(
-          (detail) => detail.mode.toUpperCase().includes('OAUTH') && detail.createRequired.length === 0,
-        );
+        // Apps with no managed login and no required setup fields can use a
+        // custom auth config. This covers MCP OAuth (DCR_OAUTH), server-to-server
+        // OAuth (S2S_OAUTH2), API keys, and no-auth toolkits. Composio then asks
+        // the user for any sign-in details on its hosted Connect Link page.
+        const creatable = (toolkit?.schemeDetails ?? []).filter((detail) => detail.createRequired.length === 0);
+        const customScheme =
+          creatable.find((detail) => detail.mode.toUpperCase().includes('OAUTH')) ??
+          creatable.find((detail) => detail.mode.toUpperCase() === 'API_KEY') ??
+          creatable[0];
         if (customScheme) {
           try {
             authConfig = await createCustomAuthConfig(toolkitSlug, displayName, customScheme.mode);
@@ -924,7 +928,7 @@ export async function beginComposioConnect(input: BeginComposioConnectInput) {
     if (!authConfig) {
       throw ApiError.badRequest(
         toolkit
-          ? `${displayName} requires custom credentials configured by a platform administrator in the Composio dashboard before it can connect.`
+          ? `${displayName} needs OAuth app credentials before members can connect it. A platform administrator must add an auth config for it in the Composio dashboard, or use a Composio-managed login where available.`
           : `No enabled auth configuration exists for ${toolkitSlug} in this Composio project. Create one in the Composio dashboard first.`,
       );
     }
