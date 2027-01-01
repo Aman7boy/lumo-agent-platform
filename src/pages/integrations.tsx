@@ -564,7 +564,7 @@ export default function IntegrationsCenterPage() {
 
       {tab === 'connections' ? (
         <Card>
-          <CardHeader title="Connections" description="Each connection is owned by this workspace and can only be used by agents you assign it to." />
+          <CardHeader title="My Connected Accounts" description="Your own accounts and shared workspace accounts you may use. Each connection can only be used by agents you assign it to." />
           <CardBody className="p-0">
             {overview.isLoading ? (
               <div className="p-4">
@@ -983,6 +983,11 @@ function ManageModal({
 
   if (!connection) return null;
   const agentList = agents.data?.agents ?? [];
+  const isUserScoped = connection.connectionScope === 'personal' || connection.connectionScope === 'org_member';
+  // Personal and member accounts are only listed for their owner. Shared
+  // workspace accounts still need the owner/admin permissions.
+  const canReconnect = isUserScoped ? can('integration.self_connect') : can('integration.connect');
+  const canDisconnect = isUserScoped ? can('integration.self_connect') : can('integration.disconnect');
 
   return (
     <Modal open onClose={onClose} title={`Manage ${connection.integrationName}`} description={connection.accountLabel ?? connection.name} size="lg">
@@ -1013,7 +1018,7 @@ function ManageModal({
                 ? 'My workspace member account'
                 : 'Shared workspace account'}
           </Badge>
-          {connection.status !== 'connected' ? (
+          {canReconnect && connection.status !== 'connected' ? (
             <Button
               size="sm"
               variant="outline"
@@ -1023,14 +1028,16 @@ function ManageModal({
               Reconnect this account
             </Button>
           ) : null}
-          <Button
-            size="sm"
-            variant="outline"
-            icon={<Plus className="h-3.5 w-3.5" />}
-            onClick={() => onReconnect(connection, false)}
-          >
-            Add another account
-          </Button>
+          {canReconnect ? (
+            <Button
+              size="sm"
+              variant="outline"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={() => onReconnect(connection, false)}
+            >
+              Add another account
+            </Button>
+          ) : null}
         </div>
 
         {isComposio ? (
@@ -1168,7 +1175,7 @@ function ManageModal({
             <Button size="sm" variant="primary" loading={assignMutation.isPending} onClick={() => assignMutation.mutate(selected)}>
               Save agent access
             </Button>
-            {can('integration.disconnect') ? (
+            {canDisconnect ? (
               <Button size="sm" variant="ghost" onClick={onDisconnect} icon={<Unplug className="h-3.5 w-3.5" />}>
                 Disconnect
               </Button>
@@ -1297,7 +1304,7 @@ function DiagnosticsPanel() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader title="Composio" description="Platform Composio project connectivity and permissions." />
+        <CardHeader title="Platform configuration — Composio" description="Platform-managed MCP and Composio infrastructure. This does not authorize any user's personal account." />
         <CardBody className="space-y-1.5 pt-0 text-[12px]">
           <p>API key configured: <Badge tone={data.composio.configured ? 'success' : 'warning'}>{data.composio.configured ? 'yes' : 'no'}</Badge></p>
           <p>Toolkit listing probe: {data.composio.probe ? data.composio.probe.message : 'not run'}</p>

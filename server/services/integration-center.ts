@@ -694,7 +694,7 @@ export async function beginOAuth(
   return { authorizationUrl: url, expiresInSeconds: 600 };
 }
 
-export async function completeOAuth(params: { state: string; code?: string; error?: string }) {
+export async function completeOAuth(params: { state: string; code?: string; error?: string; sessionUserId?: string | null }) {
   if (!params.state) throw ApiError.badRequest('Missing OAuth state');
   const stateRow = (
     await dbQuery<any>('SELECT * FROM integration_oauth_states WHERE state_hash = $1', [sha256(params.state)])
@@ -702,9 +702,34 @@ export async function completeOAuth(params: { state: string; code?: string; erro
   if (!stateRow) throw ApiError.badRequest('Invalid or unknown OAuth state');
   if (stateRow.consumed_at) throw ApiError.badRequest('This authorization link was already used');
   if (new Date(stateRow.expires_at).getTime() < Date.now()) throw ApiError.badRequest('This authorization link expired');
-  await dbQuery('UPDATE integration_oauth_states SET consumed_at = now() WHERE id = $1', [stateRow.id]);
+  // When the callback arrives in a signed-in browser, the Lumo user must be
+  // the same user who started the authorization. A browser without a session
+  // is accepted because the single-use state proves the transaction.
+  if (params.sessionUserId && stateRow.user_id && stateRow.user_id !== params.sessionUserId) {
+    throw new ApiError(
+      403,
+      'This authorization link belongs to another Lumo user. Start the connection again from your own account.',
+      'oauth_user_mismatch',
+      undefined,
+      'oauth_user_mismatch',
+    );
+  }
+  // Consume the state atomically: only one callback can win, even under a race.
+  const consumed = await dbQuery(
+    'UPDATE integration_oauth_states SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL RETURNING id',
+    [stateRow.id],
+  );
+  if (!consumed.rows.length) throw ApiError.badRequest('This authorization link was already used');
 
-  if (params.error) throw ApiError.badRequest(`The provider rejected the authorization: ${params.error}`);
+  if (params.error) {
+    const code = params.error.toLowerCase();
+    const cancelled = code === 'access_denied' || code.includes('cancel') || code.includes('denied');
+    throw ApiError.badRequest(
+      cancelled
+        ? 'Authorization was cancelled or denied at the provider. No account was connected.'
+        : `The provider rejected the authorization: ${params.error}`,
+    );
+  }
   if (!params.code) throw ApiError.badRequest('The provider did not return an authorization code');
 
   await refreshGoogleRuntime();
@@ -720,8 +745,50 @@ export async function completeOAuth(params: { state: string; code?: string; erro
   const userId = stateRow.user_id as string | null;
   const connectionScope: ConnectionScope = stateRow.connection_scope === 'personal' || stateRow.connection_scope === 'org_member' || stateRow.connection_scope === 'org_workspace' ? stateRow.connection_scope : 'org_workspace';
 
-  const connectionName = (identity.label || 'default').slice(0, 60);
+  // The provider must say which permissions it granted. When it reports the
+  // granted scopes, every requested scope must be present. A token with
+  // missing permissions is not stored as a working connection.
+  const grantedScopes = tokens.scope ? tokens.scope.split(/[ ,]+/).filter(Boolean) : [];
+  const requestedScopes = oauthScopesFor(stateRow.integration_id);
+  const missingScopes = requestedScopes.filter((scope) => !grantedScopes.includes(scope));
+  if (grantedScopes.length && requestedScopes.length && missingScopes.length) {
+    throw new ApiError(
+      400,
+      `The provider did not grant all required permissions. Missing: ${missingScopes.join(', ')}. Reconnect and approve every requested permission.`,
+      'oauth_missing_scopes',
+      undefined,
+      'oauth_missing_scopes',
+    );
+  }
+
+  // Shared workspace accounts are keyed by the account identity. A personal or
+  // member account also includes the Lumo user, so two users in one workspace
+  // who authorize the same Google account never overwrite each other's tokens.
+  const baseName = (identity.label || 'default').slice(0, 60);
+  const userScoped = isUserScopedConnectionScope(connectionScope);
+  const connectionName = userScoped && userId ? `${baseName} [${userId.slice(0, 8)}]` : baseName;
   const credentialId = await withTenant({ orgId, userId }, async (q) => {
+    // Keep the existing refresh token when the provider omits a new one on
+    // reconnect; Google commonly does this after the first consent.
+    const existing = await q.query<{ credentials_enc: string | null }>(
+      'SELECT credentials_enc FROM integration_credentials WHERE org_id = $1 AND integration_id = $2 AND name = $3',
+      [orgId, stateRow.integration_id, connectionName],
+    );
+    let previousRefreshToken: string | null = null;
+    if (existing.rows[0]?.credentials_enc) {
+      try {
+        previousRefreshToken = decryptJson<Record<string, any>>(existing.rows[0].credentials_enc).refresh_token ?? null;
+      } catch {
+        previousRefreshToken = null;
+      }
+    }
+    const storedTokens = {
+      access_token: tokens.accessToken,
+      refresh_token: tokens.refreshToken ?? previousRefreshToken,
+      token_type: tokens.tokenType,
+      scope: tokens.scope,
+    };
+    const storedScopes = grantedScopes.length ? grantedScopes : requestedScopes;
     const { rows } = await q.query<{ id: string }>(
       `INSERT INTO integration_credentials
          (org_id, integration_id, name, credentials_enc, status, metadata, created_by, mode, provider, authorized_by, account_label,
@@ -732,22 +799,17 @@ export async function completeOAuth(params: { state: string; code?: string; erro
              authorized_by = EXCLUDED.authorized_by,
              account_label = EXCLUDED.account_label, scopes = EXCLUDED.scopes,
              token_expires_at = EXCLUDED.token_expires_at, last_verified_at = now(), last_synced_at = now(),
-             last_error = NULL, revoked_at = NULL, updated_at = now(), metadata = EXCLUDED.metadata
+             last_error = NULL, status_reason = NULL, revoked_at = NULL, updated_at = now(), metadata = EXCLUDED.metadata
        RETURNING id`,
       [
         orgId,
         stateRow.integration_id,
         connectionName,
-        encryptJson({
-          access_token: tokens.accessToken,
-          refresh_token: tokens.refreshToken,
-          token_type: tokens.tokenType,
-          scope: tokens.scope,
-        }),
-        JSON.stringify({ provider: oauthProviderKey(stateRow.integration_id), external_id: identity.id, connectionScope }),
+        encryptJson(storedTokens),
+        JSON.stringify({ provider: oauthProviderKey(stateRow.integration_id), external_id: identity.id, connectionScope, ownerUserId: userId }),
         userId,
-        connectionName,
-        tokens.scope ? tokens.scope.split(/[ ,]+/).filter(Boolean) : [],
+        baseName,
+        storedScopes,
         tokens.expiresAt,
       ],
     );
@@ -759,7 +821,7 @@ export async function completeOAuth(params: { state: string; code?: string; erro
       action: 'integration.oauth_connected',
       resourceType: 'integration_credential',
       resourceId: id,
-      metadata: { integrationId: stateRow.integration_id },
+      metadata: { integrationId: stateRow.integration_id, connectionScope },
     });
     return id;
   });
@@ -783,7 +845,8 @@ export async function ensureFreshCredentials(
     const message = (error as Error).message;
     await withTenant({ orgId }, async (q) => {
       await q.query(
-        `UPDATE integration_credentials SET status = 'error', last_error = $2, updated_at = now() WHERE id = $1`,
+        `UPDATE integration_credentials SET status = 'error', status_reason = 'Token refresh failed. Reconnect the account.',
+                last_error = $2, updated_at = now() WHERE id = $1`,
         [credential.id, `Token refresh failed: ${message}`.slice(0, 500)],
       );
     });
@@ -798,7 +861,7 @@ export async function ensureFreshCredentials(
   await withTenant({ orgId }, async (q) => {
     await q.query(
       `UPDATE integration_credentials SET credentials_enc = $2, token_expires_at = $3, status = 'connected',
-              last_error = NULL, updated_at = now() WHERE id = $1`,
+              last_error = NULL, status_reason = NULL, last_verified_at = now(), updated_at = now() WHERE id = $1`,
       [credential.id, encryptJson(next), refreshed.expiresAt],
     );
   });
@@ -1908,6 +1971,9 @@ export async function revokeConnection(orgId: string, userId: string, credential
   } else if (credential.mode === 'oauth2') {
     const tokens = decryptJson<Record<string, any>>(credential.credentials_enc);
     if (tokens.access_token) await revokeOAuthToken(credential.integration_id, String(tokens.access_token));
+    if (tokens.refresh_token && tokens.refresh_token !== tokens.access_token) {
+      await revokeOAuthToken(credential.integration_id, String(tokens.refresh_token));
+    }
   }
 
   await withTenant({ orgId, userId }, async (q) => {

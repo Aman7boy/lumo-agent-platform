@@ -65,6 +65,7 @@ integrationsRouter.get(
     try {
       const result = await completeOAuth({
         state,
+        sessionUserId: req.auth?.user?.id ?? undefined,
         code: req.query.code ? String(req.query.code) : undefined,
         error: req.query.error ? String(req.query.error_description ?? req.query.error) : undefined,
       });

@@ -3,7 +3,16 @@ import { decryptJson, encryptJson } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
 import { recordAudit } from '../lib/audit.js';
 import { refreshAccessToken, oauthScopesFor } from '../lib/oauth.js';
-import { beginOAuth, ensureFreshCredentials, revokeConnection, testConnection, syncCredentialTool } from './integration-center.js';
+import {
+  beginOAuth,
+  connectionScopeOf,
+  ensureFreshCredentials,
+  isUserScopedConnectionScope,
+  parseMetadata,
+  revokeConnection,
+  testConnection,
+  syncCredentialTool,
+} from './integration-center.js';
 import { googleWorkspaceConnector } from './google-connectors.js';
 import {
   getGoogleRuntime,
@@ -56,15 +65,18 @@ function tokenStatusOf(status: string, tokenExpiresAt: string | null): 'valid' |
   return new Date(tokenExpiresAt).getTime() < Date.now() ? 'expired' : 'valid';
 }
 
-export async function listGoogleConnections(orgId: string): Promise<GoogleConnectionView[]> {
+export async function listGoogleConnections(orgId: string, userId?: string | null): Promise<GoogleConnectionView[]> {
   const { rows, agents } = await withTenant({ orgId }, async (q) => {
     const rows = await q.query<any>(
       `SELECT id, integration_id, name, status, account_label, scopes, token_expires_at, last_synced_at,
               last_verified_at, last_used_at, last_error, created_at, created_by, metadata, external_account_id
        FROM integration_credentials
        WHERE org_id = $1 AND integration_id = $2 AND revoked_at IS NULL
+         AND ($3::text IS NULL
+              OR COALESCE(metadata->'ownership'->>'ownership', metadata->>'connectionScope', 'org_workspace') NOT IN ('personal', 'org_member')
+              OR created_by::text = $3)
        ORDER BY created_at DESC`,
-      [orgId, INTEGRATION_ID],
+      [orgId, INTEGRATION_ID, userId ?? null],
     );
     const agents = await q.query<{ agent_id: string; name: string; preferred_credential_id: string | null }>(
       `SELECT a.id AS agent_id, a.name, aip.preferred_credential_id
@@ -121,9 +133,9 @@ export function overallStatus(runtime: GoogleRuntime, connections: GoogleConnect
   return 'ready_to_connect';
 }
 
-export async function getGoogleWorkspaceStatus(orgId: string) {
+export async function getGoogleWorkspaceStatus(orgId: string, userId?: string | null) {
   const runtime = await refreshGoogleRuntime();
-  const connections = await listGoogleConnections(orgId);
+  const connections = await listGoogleConnections(orgId, userId);
   const status = overallStatus(runtime, connections);
   const enabledScopes = oauthScopesFor(INTEGRATION_ID);
   return {
@@ -216,16 +228,20 @@ export async function disconnectGoogleAccount(orgId: string, userId: string, cre
   return { ok: true };
 }
 
-async function loadUsableConnection(orgId: string, credentialId: string) {
+async function loadUsableConnection(orgId: string, credentialId: string, userId?: string | null) {
   const credential = await withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
-      `SELECT id, integration_id, status, credentials_enc, token_expires_at FROM integration_credentials
+      `SELECT id, integration_id, status, credentials_enc, token_expires_at, created_by, metadata FROM integration_credentials
        WHERE id = $1 AND org_id = $2 AND integration_id = $3 AND revoked_at IS NULL`,
       [credentialId, orgId, INTEGRATION_ID],
     );
     return rows[0] ?? null;
   });
   if (!credential) throw ApiError.notFound('Google connection not found');
+  const scope = connectionScopeOf(parseMetadata(credential.metadata));
+  if (isUserScopedConnectionScope(scope) && (!userId || credential.created_by !== userId)) {
+    throw ApiError.forbidden('This account belongs to another user.', 'connection_user_mismatch');
+  }
   if (credential.status !== 'connected') {
     throw ApiError.badRequest(`This Google connection is ${credential.status}. Test or reconnect it first.`);
   }
@@ -240,7 +256,7 @@ export async function runGoogleConnectionOperation(
   args: Record<string, unknown> = {},
   userId?: string | null,
 ) {
-  const credential = await loadUsableConnection(orgId, credentialId);
+  const credential = await loadUsableConnection(orgId, credentialId, userId);
   let tokens = decryptJson<Record<string, any>>(credential.credentials_enc);
   tokens = await ensureFreshCredentials(orgId, {
     id: credential.id,
@@ -258,8 +274,8 @@ export async function runGoogleConnectionOperation(
   return result;
 }
 
-export async function listAgentGoogleAccess(orgId: string) {
-  const connections = await listGoogleConnections(orgId);
+export async function listAgentGoogleAccess(orgId: string, userId?: string | null) {
+  const connections = await listGoogleConnections(orgId, userId);
   const agents = await withTenant({ orgId }, async (q) => {
     const { rows } = await q.query<any>(
       `SELECT a.id, a.name, a.status,
@@ -300,11 +316,15 @@ export async function setAgentGoogleAccess(
     const agent = await q.query('SELECT id FROM agents WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL', [agentId, orgId]);
     if (!agent.rows.length) throw ApiError.notFound('Agent not found in this workspace');
     if (input.credentialId) {
-      const credential = await q.query(
-        `SELECT id FROM integration_credentials WHERE id = $1 AND org_id = $2 AND integration_id = $3 AND revoked_at IS NULL`,
+      const credential = await q.query<{ created_by: string | null; metadata: unknown }>(
+        `SELECT created_by, metadata FROM integration_credentials WHERE id = $1 AND org_id = $2 AND integration_id = $3 AND revoked_at IS NULL`,
         [input.credentialId, orgId, INTEGRATION_ID],
       );
       if (!credential.rows.length) throw ApiError.notFound('That Google account does not belong to this workspace');
+      const scope = connectionScopeOf(parseMetadata(credential.rows[0]!.metadata));
+      if (isUserScopedConnectionScope(scope) && credential.rows[0]!.created_by !== userId) {
+        throw ApiError.forbidden('This personal account belongs to another user and cannot be assigned to an agent.', 'connection_user_mismatch');
+      }
     }
     const previous = await q.query<{ preferred_credential_id: string | null }>(
       `SELECT preferred_credential_id FROM agent_integration_permissions
@@ -361,10 +381,10 @@ export async function setAgentGoogleAccess(
   if (connections.rows.length) {
     await withTenant({ orgId, userId }, async (q) => syncCredentialTool(q, orgId, connections.rows[0]!.id));
   }
-  return listAgentGoogleAccess(orgId);
+  return listAgentGoogleAccess(orgId, userId);
 }
 
-export async function googleWorkspaceRuntimeForOrg(orgId: string) {
+export async function googleWorkspaceRuntimeForOrg(orgId: string, userId?: string | null) {
   await getGoogleRuntime().catch(() => null);
-  return getGoogleWorkspaceStatus(orgId);
+  return getGoogleWorkspaceStatus(orgId, userId);
 }

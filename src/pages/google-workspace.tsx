@@ -82,6 +82,7 @@ interface GoogleConnection {
   tokenExpiresAt: string | null;
   scopes: string[];
   connectionScope: string;
+  ownerUserId: string | null;
   ownerName: string | null;
   lastSyncedAt: string | null;
   lastVerifiedAt: string | null;
@@ -185,6 +186,22 @@ export default function GoogleWorkspacePage() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const isPlatformAdmin = Boolean((me?.user as any)?.isPlatformAdmin);
+  const myUserId = (me?.user as any)?.id ?? null;
+
+  // Any active member can connect and manage their own Google account.
+  // Shared workspace accounts still need the owner/admin connect permission.
+  const canConnectShared = can('integration.connect');
+  const canSelfConnect = can('integration.self_connect');
+  const canConnectScopes = canConnectShared || canSelfConnect;
+  const isOwnUserAccount = (connection: GoogleConnection) =>
+    (connection.connectionScope === 'personal' || connection.connectionScope === 'org_member') &&
+    Boolean(myUserId) && connection.ownerUserId === myUserId;
+  const canManageConnection = (connection: GoogleConnection) =>
+    isOwnUserAccount(connection) ? canSelfConnect : can('integration.write');
+  const canReconnectConnection = (connection: GoogleConnection) =>
+    isOwnUserAccount(connection) ? canSelfConnect : canConnectShared;
+  const canDisconnectConnection = (connection: GoogleConnection) =>
+    isOwnUserAccount(connection) ? canSelfConnect : can('integration.disconnect');
 
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<ConfigForm | null>(null);
@@ -192,6 +209,11 @@ export default function GoogleWorkspacePage() {
   const [replaceSecret, setReplaceSecret] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; latencyMs?: number } | null>(null);
   const [scopeChoice, setScopeChoice] = useState<'org_workspace' | 'org_member' | 'personal'>('org_workspace');
+  const visibleScope: 'org_workspace' | 'org_member' | 'personal' = canConnectShared
+    ? scopeChoice
+    : scopeChoice === 'org_workspace'
+      ? 'personal'
+      : scopeChoice;
   const [browseConnection, setBrowseConnection] = useState<GoogleConnection | null>(null);
   const [pendingDisconnect, setPendingDisconnect] = useState<GoogleConnection | null>(null);
   const [agentDrafts, setAgentDrafts] = useState<Record<string, { enabled: boolean; credentialId: string }>>({});
@@ -245,10 +267,10 @@ export default function GoogleWorkspacePage() {
   };
 
   const connectMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (scopeOverride?: 'personal' | 'org_member' | 'org_workspace') =>
       api<{ authorizationUrl: string }>('/google-workspace/oauth/start', {
         method: 'POST',
-        body: { returnPath: '/app/integrations/google-workspace', connectionScope: scopeChoice },
+        body: { returnPath: '/app/integrations/google-workspace', connectionScope: scopeOverride ?? visibleScope },
       }),
     onSuccess: (result) => {
       if (!result.authorizationUrl) {
@@ -641,12 +663,12 @@ export default function GoogleWorkspacePage() {
           <Card>
             <CardHeader
               title="Connect a Google account"
-              description="Each workspace authorizes its own Google account. Tokens are stored encrypted per workspace and are never shared across tenants. My personal Google account is never used as a fallback."
+              description="Every customer authorizes their own Google account. Tokens are stored encrypted and are never shared across organizations. The platform owner's Google account is never used as a fallback."
               action={
-                can('integration.connect') ? (
+                canConnectScopes ? (
                   <div className="flex flex-wrap items-center gap-2">
-                    <Select value={scopeChoice} onChange={(event) => setScopeChoice(event.target.value as typeof scopeChoice)} className="w-52" aria-label="Connection scope">
-                      <option value="org_workspace">Organization shared account</option>
+                    <Select value={visibleScope} onChange={(event) => setScopeChoice(event.target.value as typeof scopeChoice)} className="w-52" aria-label="Connection scope">
+                      {canConnectShared ? <option value="org_workspace">Organization shared account</option> : null}
                       <option value="org_member">My organization member account</option>
                       <option value="personal">Personal account</option>
                     </Select>
@@ -724,7 +746,7 @@ export default function GoogleWorkspacePage() {
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {can('integration.write') ? (
+                          {canManageConnection(connection) ? (
                             <>
                               <Button size="sm" variant="ghost" icon={<Zap className="h-3.5 w-3.5" />} loading={testConnectionMutation.isPending && testConnectionMutation.variables === connection.id} onClick={() => testConnectionMutation.mutate(connection.id)}>
                                 Test connection
@@ -747,19 +769,29 @@ export default function GoogleWorkspacePage() {
                               Open Google Sheets <ExternalLink className="h-3 w-3" />
                             </a>
                           ) : null}
-                          {can('integration.connect') ? (
+                          {canReconnectConnection(connection) ? (
                             <Button
                               size="sm"
                               variant="ghost"
                               icon={<Link2 className="h-3.5 w-3.5" />}
                               disabled={!config.enabled || !config.complete}
                               loading={connectMutation.isPending}
-                              onClick={() => { setConnectError(null); setScopeChoice((connection.connectionScope as typeof scopeChoice) ?? 'org_workspace'); connectMutation.mutate(); }}
+                              onClick={() => {
+                                setConnectError(null);
+                                const scope = (connection.connectionScope as typeof scopeChoice) ?? 'org_workspace';
+                                setScopeChoice(scope);
+                                // Reconnect reuses the same row: the account
+                                // label (and owner for personal accounts) is
+                                // the same, so a successful consent updates
+                                // the existing connection instead of adding
+                                // a duplicate.
+                                connectMutation.mutate(scope);
+                              }}
                             >
                               Reconnect
                             </Button>
                           ) : null}
-                          {can('integration.disconnect') ? (
+                          {canDisconnectConnection(connection) ? (
                             <Button size="sm" variant="ghost" icon={<Unplug className="h-3.5 w-3.5" />} onClick={() => setPendingDisconnect(connection)}>
                               Disconnect
                             </Button>

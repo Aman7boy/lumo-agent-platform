@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { asyncHandler } from '../lib/errors.js';
+import { asyncHandler, ApiError } from '../lib/errors.js';
 import { requireAuth, requireOrg, requirePermission, requirePlatformAdmin } from '../middleware/auth.js';
+import { assertConnectScopeAllowed, assertConnectionManageAllowed, type Permission } from '../lib/rbac.js';
+import { getConnectionAccess } from '../services/integration-center.js';
 import {
   disconnectGoogleAccount,
   getGoogleWorkspaceStatus,
@@ -26,11 +28,23 @@ import {
 export const googleWorkspaceRouter = Router();
 googleWorkspaceRouter.use(requireAuth, requireOrg);
 
+/** A Google connection in this workspace that the caller is allowed to manage. */
+async function assertGoogleConnectionAccess(
+  req: any,
+  credentialId: string,
+  sharedPermission: Permission,
+) {
+  const access = await getConnectionAccess(req.auth.orgId!, credentialId);
+  if (!access || access.integrationId !== 'google_workspace') throw ApiError.notFound('Google connection not found');
+  assertConnectionManageAllowed(req.auth.role, req.auth.user!.id, access, sharedPermission);
+  return access;
+}
+
 googleWorkspaceRouter.get(
   '/status',
   requirePermission('integration.read'),
   asyncHandler(async (req, res) => {
-    res.json(await getGoogleWorkspaceStatus(req.auth.orgId!));
+    res.json(await getGoogleWorkspaceStatus(req.auth.orgId!, req.auth.user!.id));
   }),
 );
 
@@ -38,13 +52,12 @@ googleWorkspaceRouter.get(
   '/connections',
   requirePermission('integration.read'),
   asyncHandler(async (req, res) => {
-    res.json({ connections: await listGoogleConnections(req.auth.orgId!) });
+    res.json({ connections: await listGoogleConnections(req.auth.orgId!, req.auth.user!.id) });
   }),
 );
 
 googleWorkspaceRouter.post(
   '/oauth/start',
-  requirePermission('integration.connect'),
   asyncHandler(async (req, res) => {
     const input = z
       .object({
@@ -52,14 +65,18 @@ googleWorkspaceRouter.post(
         connectionScope: z.enum(['personal', 'org_member', 'org_workspace']).optional(),
       })
       .parse(req.body ?? {});
-    res.json(await startGoogleConnect(req.auth.orgId!, req.auth.user!.id, input));
+    const scope = input.connectionScope ?? 'org_workspace';
+    // Any active member can authorize their own account. A shared workspace
+    // account still needs the owner/admin connect permission.
+    assertConnectScopeAllowed(req.auth.role, scope);
+    res.json(await startGoogleConnect(req.auth.orgId!, req.auth.user!.id, { ...input, connectionScope: scope }));
   }),
 );
 
 googleWorkspaceRouter.post(
   '/connections/:id/test',
-  requirePermission('integration.write'),
   asyncHandler(async (req, res) => {
+    await assertGoogleConnectionAccess(req, req.params.id, 'integration.write');
     const result = await testGoogleAccount(req.auth.orgId!, req.auth.user!.id, req.params.id);
     res.status(result.ok ? 200 : 502).json(result);
   }),
@@ -67,16 +84,16 @@ googleWorkspaceRouter.post(
 
 googleWorkspaceRouter.post(
   '/connections/:id/refresh',
-  requirePermission('integration.write'),
   asyncHandler(async (req, res) => {
+    await assertGoogleConnectionAccess(req, req.params.id, 'integration.write');
     res.json(await refreshGoogleAccount(req.auth.orgId!, req.auth.user!.id, req.params.id));
   }),
 );
 
 googleWorkspaceRouter.delete(
   '/connections/:id',
-  requirePermission('integration.disconnect'),
   asyncHandler(async (req, res) => {
+    await assertGoogleConnectionAccess(req, req.params.id, 'integration.disconnect');
     res.json(await disconnectGoogleAccount(req.auth.orgId!, req.auth.user!.id, req.params.id));
   }),
 );
@@ -92,6 +109,7 @@ googleWorkspaceRouter.get(
         limit: z.coerce.number().int().min(1).max(100).optional(),
       })
       .parse(req.query);
+    await assertGoogleConnectionAccess(req, req.params.id, 'integration.read');
     const result = query.q
       ? await runGoogleConnectionOperation(req.auth.orgId!, req.params.id, 'drive_search', {
           query: query.q,
@@ -116,6 +134,7 @@ googleWorkspaceRouter.get(
         limit: z.coerce.number().int().min(1).max(100).optional(),
       })
       .parse(req.query);
+    await assertGoogleConnectionAccess(req, req.params.id, 'integration.read');
     const result = query.q
       ? await runGoogleConnectionOperation(req.auth.orgId!, req.params.id, 'sheets_search', { query: query.q, limit: query.limit ?? 30 }, req.auth.user!.id)
       : await runGoogleConnectionOperation(req.auth.orgId!, req.params.id, 'sheets_list', { limit: query.limit ?? 30 }, req.auth.user!.id);
@@ -127,7 +146,7 @@ googleWorkspaceRouter.get(
   '/agents',
   requirePermission('integration.read'),
   asyncHandler(async (req, res) => {
-    res.json(await listAgentGoogleAccess(req.auth.orgId!));
+    res.json(await listAgentGoogleAccess(req.auth.orgId!, req.auth.user!.id));
   }),
 );
 

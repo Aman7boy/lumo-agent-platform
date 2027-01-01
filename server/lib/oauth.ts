@@ -83,7 +83,9 @@ const PROVIDERS: Record<OAuthProviderKey, ProviderDefinition> = {
       const runtime = googleRuntimeSync();
       return { id: runtime.clientId, secret: runtime.clientSecret };
     },
-    extraAuthParams: { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
+    // `select_account` lets the user pick a different Google account even
+    // when another Google account is already signed in in the browser.
+    extraAuthParams: { access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true' },
     async identity(accessToken) {
       const base = (googleRuntimeSync().apiBaseUrl || GOOGLE_DEFAULTS.apiBaseUrl).replace(/\/+$/, '');
       const data = await getJson(`${base}/oauth2/v3/userinfo`, accessToken);
@@ -100,7 +102,7 @@ const PROVIDERS: Record<OAuthProviderKey, ProviderDefinition> = {
     tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
     supportsPkce: true,
     client: envPair('MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'),
-    extraAuthParams: { prompt: 'consent', response_mode: 'query' },
+    extraAuthParams: { prompt: 'select_account consent', response_mode: 'query' },
     async identity(accessToken) {
       const data = await getJson('https://graph.microsoft.com/v1.0/me', accessToken);
       return {
@@ -203,7 +205,8 @@ export const INTEGRATION_OAUTH: Record<string, IntegrationOAuthConfig> = {
   },
   google_calendar: {
     provider: 'google',
-    scopes: ['https://www.googleapis.com/auth/calendar', 'openid', 'email'],
+    // Least privilege: read the calendar list and read/write events only.
+    scopes: ['https://www.googleapis.com/auth/calendar.readonly', 'https://www.googleapis.com/auth/calendar.events', 'openid', 'email'],
   },
   outlook: {
     provider: 'microsoft',
