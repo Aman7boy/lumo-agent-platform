@@ -148,11 +148,15 @@ function mapToolkit(raw: any): ComposioToolkit {
   };
 }
 
-export async function listToolkits(options: { search?: string; category?: string; limit?: number } = {}): Promise<ComposioToolkit[]> {
+export async function listToolkits(options: { search?: string; category?: string; limit?: number; maxItems?: number } = {}): Promise<ComposioToolkit[]> {
+  // `limit` is the API page size, not a total. Follow every next_cursor so the
+  // full catalog is returned; a hard maxItems cap stops a broken cursor loop.
   const pageSize = Math.min(Math.max(options.limit ?? 200, 1), 1000);
+  const maxItems = Math.min(Math.max(options.maxItems ?? 10_000, 1), 20_000);
   const collected: ComposioToolkit[] = [];
+  const seen = new Set<string>();
   let cursor: string | undefined;
-  for (let page = 0; page < 10; page += 1) {
+  for (let page = 0; page < 30; page += 1) {
     const data = await request<{ items?: any[]; next_cursor?: string | null }>('/toolkits', {
       query: {
         limit: pageSize,
@@ -162,10 +166,14 @@ export async function listToolkits(options: { search?: string; category?: string
         ...(cursor ? { cursor } : {}),
       },
     });
-    const items = (data.items ?? []).map(mapToolkit).filter((toolkit) => toolkit.slug);
-    collected.push(...items);
+    const rawItems = data.items ?? [];
+    for (const toolkit of rawItems.map(mapToolkit)) {
+      if (!toolkit.slug || seen.has(toolkit.slug)) continue;
+      seen.add(toolkit.slug);
+      collected.push(toolkit);
+    }
     cursor = data.next_cursor ?? undefined;
-    if (!cursor || !items.length || collected.length >= pageSize) break;
+    if (!cursor || !rawItems.length || collected.length >= maxItems) break;
   }
   return collected;
 }

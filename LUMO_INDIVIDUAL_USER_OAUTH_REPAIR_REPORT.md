@@ -180,3 +180,39 @@ through Composio. It was not re-run here. See `LUMO_REAL_OAUTH_TEST_REPORT.md`.
 - Existing approval and tools permissions are preserved. Read actions run
   without approval; write actions require approval. Connecting an account
   does not grant an agent every action.
+
+## 11. Follow-up repair — 2027-01-01 (preview verification)
+
+Running the repaired code in the preview against the live Composio project
+found three more real defects. All three are fixed.
+
+1. **Catalog stopped at 300 toolkits.** `composioToolkits()` requested
+   `limit: 300`, and `listToolkits()` treated `limit` as the total and
+   stopped at the first page. The live project has 2627 toolkits, so about
+   2300 apps (including Notion and Slack) never appeared in the Integration
+   Center. `listToolkits()` now follows every `next_cursor` (page size up to
+   1000, hard safety cap 20,000, duplicate slugs skipped) and the catalog
+   asks for all toolkits. The live catalog grew from 319 to 2645 entries
+   (2627 Composio toolkits).
+2. **Scope picker was ignored.** Each catalog row carries
+   `connectionScope: 'org_workspace'` for legacy reasons. The frontend used
+   that value before the picker, so a new Composio connect always used the
+   shared workspace scope even when the picker showed "My personal account".
+   Now a new connect uses the picker value (`personal` by default; owner and
+   admin may pick other scopes) and a reconnect keeps the scope of that
+   existing connection.
+3. **Pending links counted as connected.** The catalog count included
+   pending/failed rows, so a card showed "1 connected" before verification.
+   The catalog count and the card badge now count only
+   `status = 'connected'` accounts.
+
+Files changed in this follow-up: `server/lib/composio.ts`,
+`server/services/integration-center.ts`, `src/pages/integrations.tsx`.
+
+Preview result: the live Composio project now lists Notion. Clicking
+Connect on Composio Notion created the managed Notion auth config
+(`ac_1UL1LmdaEgAl`) and opened the real Notion login page. The pending row
+is `personal` with Composio user id
+`user_bc4d4eb0-828d-4874-895d-341168f4b4a3`, and the callback state points to
+the preview origin at `/api/integrations/composio/callback`. Provider consent
+completion is recorded in `LUMO_REAL_OAUTH_TEST_REPORT.md`.

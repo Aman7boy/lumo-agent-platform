@@ -94,3 +94,23 @@ reconnect.
 Code, typecheck and mocked tests pass. The live UI was not viewed in a
 browser after this change (the code is not deployed). Real provider consent
 was not performed. See `LUMO_REAL_OAUTH_TEST_REPORT.md`.
+
+## Preview verification — 2027-01-01
+
+Checked in the Freebuff preview browser against the live Lumo database and
+the live Composio project (dev server with the preview origin as `APP_URL`):
+
+- Integration Center shows the full catalog: 2645 integrations
+  (2627 Composio toolkits, 12 per page). Before the pagination fix it showed
+  319 and did not include Notion or Slack.
+- Default connection scope is "My personal account".
+- Search "Notion" returns the native Notion entry (configuration required,
+  Connect disabled) and the Composio entries (Notion available, Notion MCP
+  available). No app was hidden.
+- Clicking Connect on Composio Notion started a real Composio Connect Link
+  and opened `https://app.notion.com/login`. The pending record is personal
+  and bound to the signed-in user. Provider consent is the remaining manual
+  step.
+- A card with only a pending authorization no longer shows "1 connected".
+- The full page snapshot with 2645 cards was not reviewed; only the Notion
+  search results were inspected.

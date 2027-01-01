@@ -243,9 +243,15 @@ export default function IntegrationsCenterPage() {
 
   const startMutation = useMutation({
     mutationFn: async (integration: ConnectTarget) => {
-      // A normal user always connects their own account. Shared workspace
-      // scope stays with owners and admins (the backend enforces the same rule).
-      const connectionScope = (integration as any).connectionScope ?? (can('integration.connect') ? connectScope : 'personal');
+      // A reconnect keeps the scope of that existing connection. A new connect
+      // uses the scope picker (personal by default). A normal user always gets
+      // their own account; shared scope stays with owners and admins and the
+      // backend enforces the same rule.
+      const connectionScope = integration.credentialId
+        ? ((integration as any).connectionScope ?? 'personal')
+        : can('integration.connect')
+          ? connectScope
+          : 'personal';
       if (integration.provider === 'composio' && integration.toolkitSlug) {
         return api<{ redirectUrl: string }>(`/integrations/composio/${integration.toolkitSlug}/start`, {
           method: 'POST',
@@ -481,7 +487,7 @@ export default function IntegrationsCenterPage() {
           ) : (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               {paged.map((integration) => {
-                const connectedCount = connections.filter((connection) => connection.integrationId === integration.id).length;
+                const connectedCount = connections.filter((connection) => connection.integrationId === integration.id && connection.status === 'connected').length;
                 return (
                   <Card key={integration.id} className="flex flex-col">
                     <CardBody className="flex-1 space-y-2.5">

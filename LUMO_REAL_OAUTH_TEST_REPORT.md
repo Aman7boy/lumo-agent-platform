@@ -56,3 +56,40 @@ were not.
 Environment variables needed for that live test: `APP_URL`, `MASTER_KEY` or
 `ENCRYPTION_KEY`, and the Composio key either saved in Platform Owner Console
 (database) or set as `COMPOSIO_API_KEY`; optional `COMPOSIO_BASE_URL`.
+
+## Update — 2027-01-01: real start flow tested in the preview
+
+The repaired code ran in the Freebuff preview browser (port 3000) against
+the live Lumo database and the live Composio project. `APP_URL` was set to
+the preview origin so the callback returns to the preview server.
+
+Performed and observed:
+
+1. Migration `041_individual_user_oauth.sql` applied on server start.
+2. The database-saved Composio key (not the read-only environment key)
+   passed the permission probe: toolkit listing, auth-config setup and
+   connection creation are allowed.
+3. Signed in as the workspace owner. Integration Center listed 2645
+   integrations including Notion and Slack after the catalog pagination fix.
+4. Clicked Connect on Composio Notion with scope "My personal account".
+   Lumo created the Composio managed auth config `ac_1UL1LmdaEgAl`, created
+   the pending connected-account link `ca_7gSP_FUC3bkV`, stored a pending
+   personal row, and redirected the browser to the real Notion login page
+   (`https://app.notion.com/login`).
+5. Checked the database: the pending row is `personal` with Composio user id
+   `user_bc4d4eb0-828d-4874-895d-341168f4b4a3`; the one-time state is unused,
+   unexpired and its callback URL is
+   `https://<preview-host>/api/integrations/composio/callback`.
+
+Not performed yet:
+
+- Notion consent approval, callback completion, Connected status and the
+  account identity display. This needs the user to sign in to their own
+  Notion account on the opened page. No third-party password was entered by
+  the assistant.
+- Member-role test: the live database has no ordinary member account yet.
+  Only `demo@example.com` and `amanfikadu7@gmail.com` exist; both are owners.
+  Creating a test member needs the user's permission because it changes the
+  live database.
+- Reconnect, disconnect, preferred account and agent use with a verified real
+  Notion account: blocked until consent completes.

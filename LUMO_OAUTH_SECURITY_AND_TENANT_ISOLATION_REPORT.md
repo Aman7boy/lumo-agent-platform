@@ -63,3 +63,20 @@ cross-user execute block, revoked account error and tenant isolation.
   row and blocks agent access immediately.
 - Real OAuth consent was not performed in this change. See
   `LUMO_REAL_OAUTH_TEST_REPORT.md`.
+
+## 7. Follow-up — 2027-01-01
+
+- **Fixed wrong-scope authorization start.** The frontend used the catalog
+  row value `connectionScope` (`org_workspace`) before the scope picker. An
+  owner who picked "My personal account" still created a shared workspace
+  authorization. A new connect now uses the picker value (`personal` by
+  default; shared only for owner/admin). Reconnect keeps the scope of the
+  existing row. The backend RBAC check and ownership checks are unchanged;
+  the personal and shared Composio user ids stay separate.
+- **Truthful connection state.** Pending rows are no longer counted as
+  connected in the catalog or on cards. Status "connected" still appears
+  only after Composio verification.
+- Preview evidence: the personal Notion start row has
+  `ownership: personal` and `composioUserId: user_<lumo-user-id>`. The
+  callback state is bound to the signed-in user, expires in 15 minutes and is
+  one-time.

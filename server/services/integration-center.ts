@@ -135,7 +135,7 @@ async function composioToolkits() {
   if (!composioConfigured()) return [];
   const cached = composioToolkitCache.get('all');
   if (cached && Date.now() - cached.at < COMPOSIO_CACHE_TTL) return cached.toolkits;
-  const toolkits = await listToolkits({ limit: 300 });
+  const toolkits = await listToolkits({ limit: 1000 });
   composioToolkitCache.set('all', { at: Date.now(), toolkits });
   return toolkits;
 }
@@ -233,7 +233,7 @@ export async function getCatalog(orgId: string, options: { search?: string; cate
   await withTenant({ orgId }, async (q) => {
     const { rows: grouped } = await q.query<{ integration_id: string; count: number }>(
       `SELECT integration_id, COUNT(*)::int AS count FROM integration_credentials
-       WHERE org_id = $1 AND revoked_at IS NULL GROUP BY integration_id`,
+       WHERE org_id = $1 AND revoked_at IS NULL AND status = 'connected' GROUP BY integration_id`,
       [orgId],
     );
     for (const row of grouped) counts.set(row.integration_id, Number(row.count));
