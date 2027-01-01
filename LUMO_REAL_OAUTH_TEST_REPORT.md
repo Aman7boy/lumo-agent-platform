@@ -81,15 +81,44 @@ Performed and observed:
    unexpired and its callback URL is
    `https://<preview-host>/api/integrations/composio/callback`.
 
-Not performed yet:
+6. The user approved the Notion authorization on the opened page. Composio
+   redirected to the preview callback. Lumo consumed the one-time state,
+   verified the account through Composio, and marked the connection
+   `connected`. The page returned to Integration Center with the success
+   message and the Connections tab.
+7. The Connections tab shows Notion, "Composio · owned by Aman Fikadu",
+   account identity "Aman Fikadu’s Workspace", status connected, last
+   verified just now, with Test, Manage and Disconnect. "Set preferred" is
+   hidden for personal accounts.
+8. The Test button re-verified the account through Composio (HTTP 200) and
+   refreshed the identity label. The database now stores
+   `account_label = "Aman Fikadu’s Workspace"` and `last_verified_at`.
+9. The Manage dialog shows the verified identity, status connected, personal
+   scope, and the real Notion action list (62 actions, e.g. "Fetch Notion
+   Data"). Enabling "Fetch Notion Data" created the tool
+   `composio_notion_notion_fetch_data`.
+10. Two earlier pending links (0xArchive MCP, 1ClickWebsite MCP) were marked
+    `expired` with the message "Connection link expired. Start the connection
+    again."
 
-- Notion consent approval, callback completion, Connected status and the
-  account identity display. This needs the user to sign in to their own
-  Notion account on the opened page. No third-party password was entered by
-  the assistant.
-- Member-role test: the live database has no ordinary member account yet.
-  Only `demo@example.com` and `amanfikadu7@gmail.com` exist; both are owners.
-  Creating a test member needs the user's permission because it changes the
-  live database.
-- Reconnect, disconnect, preferred account and agent use with a verified real
-  Notion account: blocked until consent completes.
+Blocked after this point:
+
+- **Real tool execution is blocked by the Composio key permission.**
+  `POST /tools/execute/NOTION_FETCH_DATA` with the database-saved key returns
+  403 `APIKey_InsufficientPermissions`: the key needs "tool_execution" write
+  access. The same key already allows auth configs and connected accounts.
+  Grant "tool_execution" write access to the project key in the Composio
+  dashboard (or use a full-access project key), then save it again in
+  Platform Owner Console → System Settings → Integrations → Composio.
+- **Member-role test:** the live database has no ordinary member account.
+  Only `demo@example.com` and `amanfikadu7@gmail.com` exist, both owners.
+  Member isolation is covered by the 49 mocked checks. A live member test
+  needs the user's permission to create a test member in the live database.
+- **Agent use:** the workspace has no agents yet ("No agents in this
+  workspace yet"), so a live agent run was not performed. The tool row and
+  permission/approval path exist; mocked tests cover the runtime isolation
+  and the connection-required error.
+- Reconnect after expiry and disconnect were not repeated on the real Notion
+  account; those paths are covered by the mocked suite.
+- Extra pending rows appeared during testing because the user clicked other
+  apps (0CodeKit, Adafruit IO). They are pending and expire automatically.

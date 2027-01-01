@@ -638,7 +638,7 @@ export default function IntegrationsCenterPage() {
                           <Button size="sm" variant="outline" onClick={() => setManageTarget(connection)}>
                             {can('integration.write') ? 'Manage' : 'View'}
                           </Button>
-                          {connection.status === 'connected' && !connection.preferred && can('integration.write') ? (
+                          {connection.status === 'connected' && connection.connectionScope === 'org_workspace' && !connection.preferred && can('integration.write') ? (
                             <Button
                               size="sm"
                               variant="outline"
@@ -902,7 +902,7 @@ function ManageModal({
     queryFn: () => api('/agents'),
     enabled: Boolean(connection),
   });
-  const availableActions = useQuery<{ actions: { slug: string; name: string; description: string; enabled: boolean }[] }>({
+  const availableActions = useQuery<{ actions: { slug: string; name: string; description: string; risk: 'read' | 'write' | 'unknown'; enabled: boolean; requiresApproval: boolean }[] }>({
     queryKey: ['connection-actions', connection?.id],
     queryFn: () => api(`/integrations/connections/${connection!.id}/actions`),
     enabled: Boolean(connection) && isComposio,
@@ -1060,7 +1060,7 @@ function ManageModal({
                       <input
                         type="checkbox"
                         className="h-3 w-3"
-                        checked={actionApproval[action.slug] ?? true}
+                        checked={actionApproval[action.slug] ?? action.requiresApproval}
                         onChange={(event) => setActionApproval((current) => ({ ...current, [action.slug]: event.target.checked }))}
                       />
                       approval
@@ -1074,7 +1074,15 @@ function ManageModal({
               variant="primary"
               className="mt-2"
               loading={actionsMutation.isPending}
-              onClick={() => actionsMutation.mutate(actionSlugs.map((slug) => ({ slug, requiresApproval: actionApproval[slug] ?? true })))}
+              onClick={() =>
+                actionsMutation.mutate(
+                  actionSlugs.map((slug) => ({
+                    slug,
+                    requiresApproval:
+                      actionApproval[slug] ?? availableActions.data?.actions.find((action) => action.slug === slug)?.requiresApproval ?? true,
+                  })),
+                )
+              }
             >
               Save enabled actions
             </Button>

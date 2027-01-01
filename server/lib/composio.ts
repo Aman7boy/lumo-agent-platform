@@ -8,7 +8,7 @@ import { currentComposioSettings, getComposioSettings, type ComposioPlatformSett
  * The version is pinned in one place (docs.composio.dev/reference, v3.1).
  * Only documented endpoints are used:
  *   GET  /toolkits
- *   GET  /tools?toolkit_slugs=…&toolkit_versions=latest
+ *   GET  /tools?toolkit_slug=…&toolkit_versions=latest
  *   GET  /auth_configs?toolkit_slug=…&is_composio_managed=true
  *   POST /connected_accounts/link
  *   GET  /connected_accounts/{id}
@@ -202,7 +202,9 @@ export async function listToolsForToolkit(toolkitSlug: string, limit = 1000): Pr
   for (let page = 0; page < 10; page += 1) {
     const data = await request<{ items?: any[]; next_cursor?: string | null }>('/tools', {
       query: {
-        toolkit_slugs: toolkitSlug,
+        // v3.1 expects `toolkit_slug` (singular, comma-separated list).
+        // `toolkit_slugs` is ignored and returns tools of every toolkit.
+        toolkit_slug: toolkitSlug,
         toolkit_versions: 'latest',
         limit: Math.min(Math.max(limit, 1), 1000),
         ...(cursor ? { cursor } : {}),
@@ -432,6 +434,37 @@ export function mapComposioAccountStatus(status: string | null | undefined): Com
   }
 }
 
+/** Cleans an optional identity value. Composio can return the literal
+ *  placeholder "REDACTED" for sensitive fields; never show that to a user. */
+function identityValue(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || /^(redacted|null|undefined|n\/a)$/i.test(trimmed)) return null;
+  return trimmed.slice(0, 120);
+}
+
+/** Safe display identity from a connected-account response. Reads only
+ *  identity fields; never returns or stores OAuth tokens. */
+function accountIdentityLabel(raw: any): string | null {
+  const data = raw?.data ?? {};
+  const params = raw?.params ?? {};
+  const ownerPerson = data?.owner?.user?.person ?? {};
+  return (
+    identityValue(raw?.account_identity?.email) ??
+    identityValue(raw?.account_identity?.username) ??
+    identityValue(raw?.account_identity?.name) ??
+    identityValue(raw?.alias) ??
+    identityValue(data?.email) ??
+    identityValue(data?.username) ??
+    identityValue(ownerPerson?.email) ??
+    identityValue(data?.owner?.user?.name) ??
+    identityValue(data?.displayName) ??
+    identityValue(data?.workspace_name) ??
+    identityValue(params?.displayName) ??
+    null
+  );
+}
+
 function mapAccount(raw: any): ComposioConnectedAccount {
   const toolkit = raw?.toolkit ?? {};
   return {
@@ -445,13 +478,8 @@ function mapAccount(raw: any): ComposioConnectedAccount {
         ? String(raw.auth_config.id)
         : null,
     userId: raw?.user_id ?? null,
-    alias: raw?.alias ?? null,
-    accountLabel:
-      raw?.account_identity?.email ??
-      raw?.account_identity?.username ??
-      raw?.account_identity?.name ??
-      raw?.alias ??
-      null,
+    alias: identityValue(raw?.alias),
+    accountLabel: accountIdentityLabel(raw),
   };
 }
 

@@ -216,3 +216,32 @@ is `personal` with Composio user id
 `user_bc4d4eb0-828d-4874-895d-341168f4b4a3`, and the callback state points to
 the preview origin at `/api/integrations/composio/callback`. Provider consent
 completion is recorded in `LUMO_REAL_OAUTH_TEST_REPORT.md`.
+
+### More defects found and fixed after consent completed
+
+4. **Wrong `/tools` query parameter.** Lumo sent `toolkit_slugs` (plural) to
+   `GET /tools`. Composio v3.1 expects `toolkit_slug` (singular, comma list)
+   as shown in the v3.1 OpenAPI document. Composio ignored the filter and
+   returned 0CodeKit tools for Notion, so the action picker showed wrong
+   actions. Fixed in `listToolsForToolkit()`; the live Notion call now
+   returns `NOTION_*` tools (62 for Notion).
+5. **Account identity not displayed.** Composio returns the identity inside
+   the connected-account object (`data.displayName`, owner email/name, etc.),
+   not in the old `account_identity` field. `mapAccount()` now reads safe
+   identity fields in a fixed order and ignores the literal `REDACTED`
+   placeholder. Notion now shows "Aman Fikadu’s Workspace". Only identity
+   fields are read; tokens are never stored, logged or shown.
+6. **Read actions defaulted to approval.** The action picker always sent
+   `requiresApproval: true`. It now uses the stored value or the risk default
+   (read = no approval, write/unknown = approval), and the picker shows the
+   real stored value. `GET /connections/:id/actions` also returns
+   `requiresApproval` now.
+7. **"Set preferred" shown on personal accounts.** The button was shown for
+   any connected account but the backend rejects personal accounts as the
+   shared workspace preferred account. The button is now shown only for
+   shared workspace accounts.
+
+Live check: the Notion connection completed consent, is `connected`, shows
+"Aman Fikadu’s Workspace", passed the Connection Test, and lists the real
+Notion actions. Real tool execution returned 403 because the saved Composio
+key lacks `tool_execution` write access; see `LUMO_REAL_OAUTH_TEST_REPORT.md`.

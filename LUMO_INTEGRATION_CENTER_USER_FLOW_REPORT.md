@@ -109,8 +109,18 @@ the live Composio project (dev server with the preview origin as `APP_URL`):
   available). No app was hidden.
 - Clicking Connect on Composio Notion started a real Composio Connect Link
   and opened `https://app.notion.com/login`. The pending record is personal
-  and bound to the signed-in user. Provider consent is the remaining manual
-  step.
+  and bound to the signed-in user.
+- After the user approved Notion consent, the callback verified the account
+  and the Connections tab showed: Notion, "Composio · owned by Aman Fikadu",
+  "Aman Fikadu’s Workspace", connected, last verified just now, with Test,
+  Manage and Disconnect. No page reload was needed.
+- Test returned 200 and refreshed the verification time. Manage showed the
+  real Notion actions (62) and enabling "Fetch Notion Data" saved the tool
+  `composio_notion_notion_fetch_data` with read risk and no approval default.
 - A card with only a pending authorization no longer shows "1 connected".
 - The full page snapshot with 2645 cards was not reviewed; only the Notion
   search results were inspected.
+- Not tested live: member role (no member exists in the live workspace),
+  agent run (no agents exist in this workspace), reconnect/disconnect on the
+  real Notion account, and real tool execution (blocked by the Composio key
+  missing `tool_execution` write access).

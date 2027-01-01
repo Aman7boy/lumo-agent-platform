@@ -1274,15 +1274,15 @@ export async function availableComposioActions(orgId: string, credentialId: stri
   if (!row) throw ApiError.notFound('Connection not found');
   if (!row.toolkit_slug) throw ApiError.badRequest('This connection is not a Composio toolkit');
   const tools = await composioToolsFor(row.toolkit_slug);
-  const assigned = new Set(
+  const assigned = new Map(
     (
       await withTenant({ orgId }, async (q) =>
-        q.query<{ tool_slug: string }>(
-          `SELECT config->>'toolSlug' AS tool_slug FROM tools WHERE org_id = $1 AND integration_id = $2`,
+        q.query<{ tool_slug: string; requires_approval: boolean }>(
+          `SELECT config->>'toolSlug' AS tool_slug, requires_approval FROM tools WHERE org_id = $1 AND integration_id = $2`,
           [orgId, row.integration_id],
         ),
       )
-    ).rows.map((tool) => tool.tool_slug),
+    ).rows.map((tool) => [tool.tool_slug, Boolean(tool.requires_approval)] as const),
   );
   return tools.map((tool) => ({
     slug: tool.slug,
@@ -1292,6 +1292,7 @@ export async function availableComposioActions(orgId: string, credentialId: stri
     outputParameters: tool.outputParameters,
     risk: tool.risk,
     enabled: assigned.has(tool.slug),
+    requiresApproval: assigned.has(tool.slug) ? assigned.get(tool.slug)! : tool.risk !== 'read',
   }));
 }
 
