@@ -120,7 +120,9 @@ the live Composio project (dev server with the preview origin as `APP_URL`):
 - A card with only a pending authorization no longer shows "1 connected".
 - The full page snapshot with 2645 cards was not reviewed; only the Notion
   search results were inspected.
+- Real Notion tool execution was verified directly through
+  `executeComposioAction` (`NOTION_FETCH_DATA`, `fetch_type: "all"`): success,
+  one result page. The saved Composio key is Full access.
 - Not tested live: member role (no member exists in the live workspace),
   agent run (no agents exist in this workspace), reconnect/disconnect on the
-  real Notion account, and real tool execution (blocked by the Composio key
-  missing `tool_execution` write access).
+  real Notion account.

@@ -243,5 +243,9 @@ completion is recorded in `LUMO_REAL_OAUTH_TEST_REPORT.md`.
 
 Live check: the Notion connection completed consent, is `connected`, shows
 "Aman Fikadu’s Workspace", passed the Connection Test, and lists the real
-Notion actions. Real tool execution returned 403 because the saved Composio
-key lacks `tool_execution` write access; see `LUMO_REAL_OAUTH_TEST_REPORT.md`.
+Notion actions. Real tool execution of `NOTION_FETCH_DATA` through
+`executeComposioAction` with the saved Composio project key returned success
+(one result page). The saved "Lumo Agent Platform" key is Full access in the
+Composio dashboard. An earlier 403 came from a diagnostic script that used
+the read-only `COMPOSIO_API_KEY` environment key, not from the saved key.
+See `LUMO_REAL_OAUTH_TEST_REPORT.md`.

@@ -101,15 +101,24 @@ Performed and observed:
     `expired` with the message "Connection link expired. Start the connection
     again."
 
-Blocked after this point:
+11. **Real Notion tool execution succeeded.** A direct call through Lumo's
+    `executeComposioAction` for `NOTION_FETCH_DATA` with `{ fetch_type:
+    "all", page_size: 5 }`, the Notion connection
+    `486422c3-8967-430a-a5e4-3c3481aed7d6` and the database-saved Composio key
+    returned success with one result page (`has_more = false`). The tool call
+    used the connection's personal Composio user id and was audited in
+    `last_used_at`.
 
-- **Real tool execution is blocked by the Composio key permission.**
-  `POST /tools/execute/NOTION_FETCH_DATA` with the database-saved key returns
-  403 `APIKey_InsufficientPermissions`: the key needs "tool_execution" write
-  access. The same key already allows auth configs and connected accounts.
-  Grant "tool_execution" write access to the project key in the Composio
-  dashboard (or use a full-access project key), then save it again in
-  Platform Owner Console → System Settings → Integrations → Composio.
+Correction: an earlier 403 `APIKey_InsufficientPermissions` for
+`tool_execution` came from a diagnostic script that read the read-only
+`COMPOSIO_API_KEY` environment key before the database settings were loaded.
+It was not a limit of the saved key. The Composio dashboard shows the saved
+"Lumo Agent Platform" key as **Full access**. The running server loads the
+database settings at startup (`server/index.ts`), so it uses that key. No key
+permission change was needed.
+
+Not performed:
+
 - **Member-role test:** the live database has no ordinary member account.
   Only `demo@example.com` and `amanfikadu7@gmail.com` exist, both owners.
   Member isolation is covered by the 49 mocked checks. A live member test
